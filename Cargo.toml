@@ -8,6 +8,10 @@ repository = "https://github.com/nikhilsaps/luxon"
 
 [dependencies]
 eframe = "0.38"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+dirs = "6"
 
 [profile.release]
 opt-level = 3

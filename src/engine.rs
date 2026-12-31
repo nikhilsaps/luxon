@@ -1,17 +1,17 @@
-//! Inference backends for luxon.
-//!
-//! M0 ships a mock responder. M1 adds a mistral.rs-backed engine behind a
-//! feature flag, sharing this same trait so the GUI never has to change.
+//! Inference backends. The GUI only ever talks to the `Engine` trait, so
+//! swapping MockEngine for a real mistral.rs backend (M2) changes nothing above.
+
+use crate::model::{Message, Parameters, Role};
 
 pub trait Engine {
-    /// Human-readable backend name, shown in the UI.
     fn name(&self) -> &str;
 
-    /// Send a prompt, get a reply. Synchronous for M0; M1 moves to streaming.
-    fn send(&mut self, prompt: &str) -> String;
+    /// Generate a reply given the system prompt, prior messages, and sampling
+    /// parameters. Synchronous for now; M2 switches to token streaming.
+    fn generate(&mut self, system: &str, history: &[Message], params: &Parameters) -> String;
 }
 
-/// A stand-in engine that echoes, so the app is usable before real inference.
+/// A stand-in engine so the whole app is usable before real inference lands.
 pub struct MockEngine {
     turns: usize,
 }
@@ -33,13 +33,23 @@ impl Engine for MockEngine {
         "mock"
     }
 
-    fn send(&mut self, prompt: &str) -> String {
+    fn generate(&mut self, system: &str, history: &[Message], params: &Parameters) -> String {
         self.turns += 1;
+        let last_user = history
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User)
+            .map(|m| m.text.as_str())
+            .unwrap_or("");
         format!(
-            "(mock #{}) you said {} chars: \"{}\"",
+            "(mock #{} | temp {:.2}, top_p {:.2}, top_k {}) \
+             system is {} chars. You said: \"{}\"",
             self.turns,
-            prompt.chars().count(),
-            prompt
+            params.temperature,
+            params.top_p,
+            params.top_k,
+            system.chars().count(),
+            last_user
         )
     }
 }

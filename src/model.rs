@@ -1,0 +1,144 @@
+//! Core data types for luxon, shaped to mirror Jan's on-disk model so the two
+//! are conceptually interchangeable (threads, assistants, parameters).
+
+use serde::{Deserialize, Serialize};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Message {
+    pub id: String,
+    pub role: Role,
+    pub text: String,
+    pub created_at: i64,
+    #[serde(default)]
+    pub tokens: Option<u32>,
+    #[serde(default)]
+    pub tokens_per_sec: Option<f32>,
+}
+
+impl Message {
+    pub fn new(role: Role, text: impl Into<String>) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            role,
+            text: text.into(),
+            created_at: now_ms(),
+            tokens: None,
+            tokens_per_sec: None,
+        }
+    }
+}
+
+/// Sampling parameters, same knobs Jan exposes per assistant.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Parameters {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub repeat_penalty: f32,
+    pub max_tokens: u32,
+}
+
+impl Default for Parameters {
+    fn default() -> Self {
+        Self {
+            temperature: 0.7,
+            top_p: 0.8,
+            top_k: 20,
+            repeat_penalty: 1.12,
+            max_tokens: 2048,
+        }
+    }
+}
+
+/// A named persona with a system prompt + default sampling parameters.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Assistant {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub instructions: String,
+    pub parameters: Parameters,
+}
+
+impl Default for Assistant {
+    fn default() -> Self {
+        Self {
+            id: "luxon".to_owned(),
+            name: "luxon".to_owned(),
+            description: "A helpful local assistant.".to_owned(),
+            instructions:
+                "You are luxon, a concise, helpful local assistant. Answer directly.\nCurrent date: {{current_date}}"
+                    .to_owned(),
+            parameters: Parameters::default(),
+        }
+    }
+}
+
+/// A conversation. Messages live beside it in messages.jsonl.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Thread {
+    pub id: String,
+    pub title: String,
+    pub model_id: String,
+    pub created: i64,
+    pub updated: i64,
+}
+
+impl Thread {
+    pub fn new(title: impl Into<String>, model_id: impl Into<String>) -> Self {
+        let now = now_ms();
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: title.into(),
+            model_id: model_id.into(),
+            created: now,
+            updated: now,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    System,
+    Dark,
+    Light,
+}
+
+/// App-wide settings (mirrors Jan's settings.json + engine knobs).
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Settings {
+    pub theme: ThemeMode,
+    pub default_model: String,
+    pub ctx_size: u32,
+    pub gpu_layers: i32,
+    pub threads: i32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::Dark,
+            default_model: "mock".to_owned(),
+            ctx_size: 8192,
+            gpu_layers: -1,
+            threads: -1,
+        }
+    }
+}
