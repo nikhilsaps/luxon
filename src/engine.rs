@@ -90,3 +90,78 @@ impl Engine for MockEngine {
         Generation { rx }
     }
 }
+
+// ---------------------------------------------------------------------------
+// EngineConfig: a cloneable snapshot of everything needed to build an Engine.
+// Both the GUI (current_engine) and the local HTTP server construct engines
+// from this, so they stay in perfect lockstep.
+// ---------------------------------------------------------------------------
+
+use crate::providers::Provider;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone)]
+pub struct EngineConfig {
+    pub provider: String,
+    pub model: String,
+    pub llama_bin: PathBuf,
+    pub gpu_layers: i32,
+    pub ctx_size: u32,
+    pub threads: i32,
+    pub log_dir: PathBuf,
+    pub providers: Vec<Provider>,
+}
+
+impl EngineConfig {
+    pub fn label(&self) -> String {
+        if self.provider.is_empty() || self.model.is_empty() {
+            return "mock".to_owned();
+        }
+        if self.provider == "local" {
+            return format!("local:{}", local_label(&self.model));
+        }
+        format!("{}:{}", self.provider, self.model)
+    }
+
+    pub fn build(&self, llama: Arc<Mutex<llamacpp::LlamaManager>>) -> Box<dyn Engine> {
+        if self.provider.is_empty() || self.model.is_empty() {
+            return Box::new(MockEngine::new());
+        }
+        if self.provider == "local" {
+            return Box::new(llamacpp::LlamaEngine::new(
+                llama,
+                self.llama_bin.clone(),
+                self.model.clone(),
+                local_label(&self.model),
+                self.gpu_layers,
+                self.ctx_size,
+                self.threads,
+                self.log_dir.clone(),
+            ));
+        }
+        if let Some(p) = self.providers.iter().find(|p| p.id == self.provider) {
+            if p.active && !p.api_key.is_empty() {
+                return Box::new(openai_http::OpenAiHttp::new(
+                    p.base_url.clone(),
+                    p.api_key.clone(),
+                    self.model.clone(),
+                    format!("{}:{}", p.id, self.model),
+                ));
+            }
+        }
+        Box::new(MockEngine::new())
+    }
+}
+
+/// Short display label for a local model path (parent folder or file stem).
+pub fn local_label(path: &str) -> String {
+    let p = std::path::Path::new(path);
+    p.parent()
+        .and_then(|par| par.file_name())
+        .and_then(|x| x.to_str())
+        .filter(|s| *s != "models")
+        .map(|s| s.to_string())
+        .or_else(|| p.file_stem().and_then(|x| x.to_str()).map(|s| s.to_string()))
+        .unwrap_or_else(|| path.to_string())
+}

@@ -15,6 +15,8 @@ use std::sync::mpsc::Receiver;
 
 use crate::hub::{self, DownloadJob, HubFile, HubModel};
 use crate::providers::Provider;
+use crate::engine::EngineConfig;
+use crate::server::LocalServer;
 use crate::store::{self, LocalModel};
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -48,6 +50,7 @@ enum SettingsTab {
     Parameters,
     Assistant,
     Engine,
+    Server,
     About,
 }
 
@@ -79,6 +82,10 @@ pub struct LuxonApp {
     hub_status: String,
     hub_rx: Option<Receiver<HubMsg>>,
     downloads: Vec<DownloadJob>,
+    // ---- Local server ----
+    server: LocalServer,
+    server_cfg: Arc<Mutex<EngineConfig>>,
+    server_port: String,
 }
 
 impl LuxonApp {
@@ -94,7 +101,7 @@ impl LuxonApp {
             .unwrap_or_default();
         let local_models =
             store::scan_models(&store::models_dir(&settings.models_dir));
-        Self {
+        let mut app = Self {
             settings,
             assistants,
             active_asst: 0,
@@ -117,6 +124,43 @@ impl LuxonApp {
             hub_status: String::new(),
             hub_rx: None,
             downloads: Vec::new(),
+            server: LocalServer::new(),
+            server_cfg: Arc::new(Mutex::new(EngineConfig {
+                provider: String::new(),
+                model: String::new(),
+                llama_bin: store::llama_bin(""),
+                gpu_layers: -1,
+                ctx_size: 8192,
+                threads: -1,
+                log_dir: store::log_dir(),
+                providers: Vec::new(),
+            })),
+            server_port: "1337".to_owned(),
+        };
+        // Optional autostart for headless testing: LUXON_SERVER_PORT=1337.
+        if let Ok(pv) = std::env::var("LUXON_SERVER_PORT") {
+            if let Ok(port) = pv.trim().parse::<u16>() {
+                app.server_port = port.to_string();
+                if let Ok(mut c) = app.server_cfg.lock() {
+                    *c = app.engine_config();
+                }
+                let _ = app.server.start(port, app.server_cfg.clone(), app.llama.clone());
+            }
+        }
+        app
+    }
+
+    /// Snapshot everything needed to build an engine from current state.
+    fn engine_config(&self) -> EngineConfig {
+        EngineConfig {
+            provider: self.settings.selected_provider.clone(),
+            model: self.settings.selected_model.clone(),
+            llama_bin: store::llama_bin(&self.settings.llama_bin),
+            gpu_layers: self.settings.gpu_layers,
+            ctx_size: self.settings.ctx_size,
+            threads: self.settings.threads,
+            log_dir: store::log_dir(),
+            providers: self.providers.clone(),
         }
     }
 
@@ -136,49 +180,11 @@ impl LuxonApp {
     /// Build the engine for the currently selected provider+model, or the mock
     /// engine when nothing usable is selected.
     fn current_engine(&self) -> Box<dyn Engine> {
-        let pid = &self.settings.selected_provider;
-        if pid.is_empty() || self.settings.selected_model.is_empty() {
-            return Box::new(MockEngine::new());
-        }
-        // Local GGUF via managed llama.cpp subprocess.
-        if pid == "local" {
-            let bin = store::llama_bin(&self.settings.llama_bin);
-            let model_path = self.settings.selected_model.clone();
-            let label = local_label(&model_path);
-            return Box::new(LlamaEngine::new(
-                self.llama.clone(),
-                bin,
-                model_path,
-                label,
-                self.settings.gpu_layers,
-                self.settings.ctx_size,
-                self.settings.threads,
-                store::log_dir(),
-            ));
-        }
-        // Remote OpenAI-compatible provider.
-        if let Some(p) = self.providers.iter().find(|p| &p.id == pid) {
-            if p.active && !p.api_key.is_empty() {
-                return Box::new(OpenAiHttp::new(
-                    p.base_url.clone(),
-                    p.api_key.clone(),
-                    self.settings.selected_model.clone(),
-                    format!("{}:{}", p.id, self.settings.selected_model),
-                ));
-            }
-        }
-        Box::new(MockEngine::new())
+        self.engine_config().build(self.llama.clone())
     }
 
     fn engine_label(&self) -> String {
-        let pid = &self.settings.selected_provider;
-        if pid.is_empty() || self.settings.selected_model.is_empty() {
-            return "mock".to_owned();
-        }
-        if pid == "local" {
-            return format!("local:{}", local_label(&self.settings.selected_model));
-        }
-        format!("{}:{}", pid, self.settings.selected_model)
+        self.engine_config().label()
     }
 
     fn select_thread(&mut self, id: &str) {
@@ -866,6 +872,7 @@ impl LuxonApp {
                 ui.selectable_value(&mut self.tab, SettingsTab::Parameters, "Parameters");
                 ui.selectable_value(&mut self.tab, SettingsTab::Assistant, "Assistant");
                 ui.selectable_value(&mut self.tab, SettingsTab::Engine, "Engine");
+                ui.selectable_value(&mut self.tab, SettingsTab::Server, "Server");
                 ui.selectable_value(&mut self.tab, SettingsTab::Logs, "Logs");
                 ui.selectable_value(&mut self.tab, SettingsTab::About, "About");
             });
@@ -878,6 +885,7 @@ impl LuxonApp {
                 SettingsTab::Parameters => self.tab_parameters(ui),
                 SettingsTab::Assistant => self.tab_assistant(ui),
                 SettingsTab::Engine => self.tab_engine(ui),
+                SettingsTab::Server => self.tab_server(ui),
                 SettingsTab::Logs => self.tab_logs(ui),
                 SettingsTab::About => self.tab_about(ui),
             });
@@ -1274,6 +1282,74 @@ impl LuxonApp {
         }
     }
 
+    fn tab_server(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Local API Server");
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(
+                "Serve the currently selected model over an OpenAI-compatible HTTP API on                  localhost, so other apps can use luxon as their backend. Endpoints:                  GET /v1/models and POST /v1/chat/completions (streaming supported).",
+            )
+            .weak(),
+        );
+        ui.add_space(10.0);
+
+        let running = self.server.is_running();
+        ui.horizontal(|ui| {
+            ui.label("Port");
+            ui.add_enabled(
+                !running,
+                egui::TextEdit::singleline(&mut self.server_port).desired_width(80.0),
+            );
+            if running {
+                if ui.button("Stop").clicked() {
+                    self.server.stop();
+                }
+            } else if ui.button("Start").clicked() {
+                let port: u16 = self.server_port.trim().parse().unwrap_or(1337);
+                self.server_port = port.to_string();
+                if let Ok(mut c) = self.server_cfg.lock() {
+                    *c = self.engine_config();
+                }
+                let _ = self.server.start(
+                    port,
+                    self.server_cfg.clone(),
+                    self.llama.clone(),
+                );
+            }
+        });
+
+        ui.add_space(8.0);
+        if running {
+            let base = format!("http://127.0.0.1:{}", self.server.port());
+            ui.horizontal(|ui| {
+                ui.colored_label(egui::Color32::from_rgb(120, 200, 120), "running");
+                ui.monospace(format!("{base}/v1"));
+            });
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("Serving model").strong());
+            ui.monospace(self.engine_label());
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("Try it").strong());
+            let curl = format!(
+                "curl {base}/v1/chat/completions -H \"Content-Type: application/json\" -d \"{{\\\"messages\\\":[{{\\\"role\\\":\\\"user\\\",\\\"content\\\":\\\"hi\\\"}}]}}\"",
+            );
+            ui.horizontal(|ui| {
+                if ui.small_button("copy").clicked() {
+                    ui.ctx().copy_text(curl.clone());
+                }
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&curl).monospace().small()).wrap(),
+                );
+            });
+        } else {
+            ui.colored_label(egui::Color32::from_rgb(180, 180, 180), "stopped");
+            if let Some(e) = self.server.last_error() {
+                ui.add_space(6.0);
+                ui.colored_label(egui::Color32::from_rgb(220, 140, 120), e);
+            }
+        }
+    }
+
     fn tab_logs(&mut self, ui: &mut egui::Ui) {
         ui.heading("Logs");
         ui.add_space(4.0);
@@ -1355,6 +1431,9 @@ impl eframe::App for LuxonApp {
 
         self.poll_generation(&ctx);
         self.hub_poll(&ctx);
+        if let Ok(mut c) = self.server_cfg.lock() {
+            *c = self.engine_config();
+        }
 
         egui::Panel::top("header").show(ui, |ui| self.header(ui));
         egui::Panel::left("sidebar")

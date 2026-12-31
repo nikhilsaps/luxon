@@ -8,6 +8,7 @@ mod hub;
 mod markdown;
 mod model;
 mod providers;
+mod server;
 mod store;
 
 use app::LuxonApp;
