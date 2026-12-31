@@ -176,7 +176,7 @@ fn handle(
                         error = Some(e);
                         break;
                     }
-                    GenEvent::Status(_) => {}
+                    _ => {}
                 }
             }
             if let Some(e) = error {
@@ -315,7 +315,11 @@ impl Read for SseReader {
                     self.pos = 0;
                     self.done = true;
                 }
-                Ok(GenEvent::Status(_)) => continue,
+                Ok(GenEvent::Thinking(t)) => {
+                    self.buf = self.chunk(json!({ "reasoning_content": t }));
+                    self.pos = 0;
+                }
+                Ok(_) => continue,
                 Err(_) => {
                     self.done = true;
                     return Ok(0);

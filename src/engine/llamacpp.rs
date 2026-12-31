@@ -20,6 +20,11 @@ pub struct LlamaManager {
     model_path: Option<String>,
     port: u16,
     log_path: Option<PathBuf>,
+    /// Launch settings the running server was started with (model, ctx,
+    /// gpu layers, kv type); a change restarts it.
+    launch_key: String,
+    /// Last time a chat used the server (for idle auto-unload).
+    last_used: Option<Instant>,
 }
 
 impl LlamaManager {
@@ -45,6 +50,21 @@ impl LlamaManager {
             let _ = c.wait();
         }
         self.model_path = None;
+        self.launch_key.clear();
+        self.last_used = None;
+    }
+
+    /// Mark the server as just used (resets the idle timer).
+    pub fn touch(&mut self) {
+        if self.child.is_some() {
+            self.last_used = Some(Instant::now());
+        }
+    }
+
+    /// Seconds since the server was last used (None = not running).
+    pub fn idle_secs(&self) -> Option<u64> {
+        self.child.as_ref()?;
+        self.last_used.map(|t| t.elapsed().as_secs())
     }
 
     /// Ensure a server is running for `model_path`; return its base_url
@@ -57,9 +77,12 @@ impl LlamaManager {
         ngl: i32,
         ctx: u32,
         threads: i32,
+        kv: &str,
         log_dir: &Path,
     ) -> Result<String, String> {
-        if self.is_running() && self.model_path.as_deref() == Some(model_path) {
+        let key = format!("{model_path}|{ctx}|{ngl}|{threads}|{kv}");
+        if self.is_running() && self.launch_key == key {
+            self.touch();
             return Ok(self.base_url());
         }
         // Different model (or dead): restart.
@@ -101,12 +124,24 @@ impl LlamaManager {
         if let Some(mm) = crate::store::find_mmproj(model_path) {
             cmd.arg("--mmproj").arg(mm);
         }
+        // Quantized KV cache halves (q8_0) or quarters (q4_0) context memory.
+        // llama.cpp needs flash attention for a quantized V cache.
+        if !kv.is_empty() && kv != "f16" {
+            cmd.arg("-ctk").arg(kv).arg("-ctv").arg(kv).arg("-fa").arg("on");
+        }
+        // One chat at a time: give the single slot the whole context.
+        cmd.arg("-np").arg("1");
         cmd.stdout(std::process::Stdio::from(log))
             .stderr(std::process::Stdio::from(log_err));
         no_window(&mut cmd);
 
         let child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+        // Kill-on-close job: no orphaned llama-server holding VRAM if luxon
+        // is force-closed or crashes.
+        crate::sys::adopt(&child);
         self.child = Some(child);
+        self.launch_key = key;
+        self.last_used = Some(Instant::now());
         self.model_path = Some(model_path.to_string());
         self.port = port;
         self.log_path = Some(log_path);
@@ -163,15 +198,7 @@ fn pick_port() -> u16 {
         .unwrap_or(18099)
 }
 
-#[cfg(windows)]
-fn no_window(cmd: &mut std::process::Command) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    cmd.creation_flags(CREATE_NO_WINDOW);
-}
-
-#[cfg(not(windows))]
-fn no_window(_cmd: &mut std::process::Command) {}
+use crate::sys::no_window;
 
 /// An Engine backed by a managed llama-server subprocess.
 pub struct LlamaEngine {
@@ -186,9 +213,16 @@ pub struct LlamaEngine {
     /// OpenAI tool defs + executor (MCP, RAG, extensions). Empty = plain chat.
     tools: Vec<serde_json::Value>,
     tool_exec: Option<Arc<dyn crate::mcp::ToolExec>>,
+    kv: String,
 }
 
 impl LlamaEngine {
+    /// KV cache type ("f16" default, "q8_0", "q4_0").
+    pub fn with_kv(mut self, kv: String) -> Self {
+        self.kv = kv;
+        self
+    }
+
     /// Let the local model call tools (llama-server --jinja speaks the
     /// OpenAI tool-call format).
     pub fn with_tools(mut self, tools: Vec<serde_json::Value>, exec: Arc<dyn crate::mcp::ToolExec>) -> Self {
@@ -219,6 +253,7 @@ impl LlamaEngine {
             log_dir,
             tools: Vec::new(),
             tool_exec: None,
+            kv: "f16".to_owned(),
         }
     }
 }
@@ -235,6 +270,7 @@ impl Engine for LlamaEngine {
         let model_path = self.model_path.clone();
         let (ngl, ctx, threads) = (self.ngl, self.ctx, self.threads);
         let log_dir = self.log_dir.clone();
+        let kv = self.kv.clone();
         let model_label = self.label.clone();
         let messages = build_messages(system, history);
         let params = params.clone();
@@ -252,7 +288,7 @@ impl Engine for LlamaEngine {
                         return;
                     }
                 };
-                match m.ensure(&bin, &model_path, ngl, ctx, threads, &log_dir) {
+                match m.ensure(&bin, &model_path, ngl, ctx, threads, &kv, &log_dir) {
                     Ok(u) => u,
                     Err(e) => {
                         let _ = tx.send(GenEvent::Error(e));
@@ -264,6 +300,9 @@ impl Engine for LlamaEngine {
             match exec {
                 Some(exec) => stream_chat_tools(&url, &[], &model_label, messages, &params, &tools, &exec, &tx),
                 None => stream_chat(&url, "", &body, &tx),
+            }
+            if let Ok(mut m) = manager.lock() {
+                m.touch();
             }
         });
 
@@ -305,6 +344,7 @@ mod tests {
                     break;
                 }
                 Ok(GenEvent::Error(e)) => panic!("engine error: {e}"),
+                Ok(_) => {}
                 Err(e) => panic!("timeout/disconnect: {e}"),
             }
         }
@@ -352,11 +392,55 @@ mod tests {
                     break;
                 }
                 Ok(GenEvent::Error(e)) => panic!("engine error: {e}"),
+                Ok(_) => {}
                 Err(e) => panic!("timeout/disconnect: {e}"),
             }
         }
         eprintln!("REPLY: {}", out.replace('\n', " | "));
         let want = (48613i64 * 7919 - 12345).to_string();
         assert!(out.replace(',', "").contains(&want), "expected {want}");
+    }
+
+    /// llama-server with a q8_0 KV cache: an answer, any Thinking events,
+    /// and the server's prompt token count.
+    /// LX_BIN, LX_MODEL (a thinking model, e.g. Jan-v3.5-4B).
+    #[test]
+    #[ignore]
+    fn thinking_real() {
+        let bin = std::env::var("LX_BIN").expect("LX_BIN");
+        let model = std::env::var("LX_MODEL").expect("LX_MODEL");
+        let log_dir = std::env::temp_dir().join("luxon-think-test");
+        let eng = LlamaEngine::new(LlamaManager::shared(), PathBuf::from(bin), model, "local".into(), -1, 8192, -1, log_dir.clone())
+            .with_kv("q8_0".into());
+        let m = Message::new(Role::User, "What is 17 * 23? Think it through, then answer with just the number.");
+        let mut p = Parameters::default();
+        p.max_tokens = 1500;
+        let gen = eng.start("You are a helpful assistant.", &[m], &p);
+        let (mut out, mut think, mut usage) = (String::new(), String::new(), None);
+        loop {
+            match gen.rx.recv_timeout(Duration::from_secs(240)) {
+                Ok(GenEvent::Token(t)) => out.push_str(&t),
+                Ok(GenEvent::Thinking(t)) => think.push_str(&t),
+                Ok(GenEvent::Usage { prompt_tokens }) => usage = Some(prompt_tokens),
+                Ok(GenEvent::Done { tokens, tok_per_sec }) => {
+                    eprintln!("DONE {tokens} tokens @ {tok_per_sec:.1} tok/s");
+                    break;
+                }
+                Ok(GenEvent::Error(e)) => panic!("engine error: {e}"),
+                Ok(_) => {}
+                Err(e) => panic!("timeout/disconnect: {e}"),
+            }
+        }
+        eprintln!("THINK {} chars: {}", think.len(), think.chars().take(160).collect::<String>().replace('\n', " "));
+        eprintln!("REPLY: {}", out.replace('\n', " | "));
+        eprintln!("USAGE prompt_tokens={usage:?}");
+        let log = std::fs::read_to_string(log_dir.join("llama-server.log")).unwrap_or_default();
+        for l in log.lines().filter(|l| l.contains("type_k") || l.contains("n_ctx_slot") || l.contains("n_slots")).take(4) {
+            eprintln!("LOG: {l}");
+        }
+        // Jan-v3.5 reasons in plain text; reasoning_content is covered by
+        // openai_http::reasoning_real against Fermion.
+        assert!(out.contains("391") || think.contains("391"));
+        assert!(usage.is_some(), "no usage.prompt_tokens");
     }
 }

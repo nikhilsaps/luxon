@@ -24,6 +24,10 @@ rfd = "0.18"
 base64 = "0.22"
 # Text out of attached PDFs (pure Rust).
 pdf-extract = "0.12"
+# Quick-ask global hotkey + tray icon.
+global-hotkey = "0.11"
+tray-icon = "0.29"
+raw-window-handle = "0.6"
 mistralrs = { version = "0.8", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"], optional = true }

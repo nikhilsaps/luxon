@@ -43,8 +43,28 @@ enum MsgAction {
     Regen,
 }
 
+/// A summary generation that folds older messages (`upto` exclusive).
+struct Compaction {
+    gen: Generation,
+    upto: usize,
+    text: String,
+    /// Send the pending user turn once the summary is in.
+    then_generate: bool,
+}
+
+/// One entry in the Ctrl+K palette.
+#[derive(Clone)]
+enum PaletteItem {
+    Thread(String),
+    Model(String, String),
+    NewChat,
+    Settings,
+    Hub,
+}
+
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum SettingsTab {
+    Prompts,
     General,
     Appearance,
     Assistant,
@@ -164,6 +184,34 @@ pub struct LuxonApp {
     partials: Vec<(String, String, u64)>,
     /// Also fetch the repo's vision projector with a model.
     hub_with_mmproj: bool,
+    // ---- M9 ----
+    /// When the current reply started (for "Thought for Ns").
+    gen_started: Option<std::time::Instant>,
+    /// Raw streamed text of the current reply (inline <think> parsing).
+    gen_raw: String,
+    /// Prompt tokens reported by the server for the current reply.
+    gen_prompt_tokens: Option<u32>,
+    compaction: Option<Compaction>,
+    show_compacted: bool,
+    /// Cached GGUF header for the selected local model.
+    gguf_cache: std::collections::BTreeMap<String, Option<crate::gguf::GgufInfo>>,
+    gpu: Arc<Mutex<Option<crate::sys::Gpu>>>,
+    runtime_job: Option<Arc<crate::runtime::Job>>,
+    runtime_variant: crate::runtime::Variant,
+    update: Arc<Mutex<Option<(String, String)>>>,
+    desktop: Option<crate::quick::Desktop>,
+    hwnd: Option<isize>,
+    /// Full-text search cache: thread id -> lowercase text of all messages.
+    search_cache: Option<Vec<(String, String)>>,
+    palette_open: bool,
+    palette_query: String,
+    palette_sel: usize,
+    prompts: Vec<crate::prompts::Prompt>,
+    prompt_new_name: String,
+    prompt_new_text: String,
+    fermion_child: Option<std::process::Child>,
+    update_dismissed: bool,
+    update_checking: bool,
 }
 
 impl LuxonApp {
@@ -185,6 +233,7 @@ impl LuxonApp {
         let local_models =
             store::scan_models(&store::models_dir(&settings.models_dir));
         let (prov_tx, prov_rx) = std::sync::mpsc::channel();
+        let hwnd = crate::quick::hwnd_of(cc);
         let mut app = Self {
             settings,
             assistants,
@@ -216,6 +265,7 @@ impl LuxonApp {
                 llama_bin: store::llama_bin(""),
                 gpu_layers: -1,
                 ctx_size: 8192,
+                kv_cache: "f16".to_owned(),
                 threads: -1,
                 log_dir: store::log_dir(),
                 providers: Vec::new(),
@@ -271,7 +321,68 @@ impl LuxonApp {
             ext_confirm_remove: None,
             partials: Vec::new(),
             hub_with_mmproj: true,
+            gen_started: None,
+            gen_raw: String::new(),
+            gen_prompt_tokens: None,
+            compaction: None,
+            show_compacted: false,
+            gguf_cache: Default::default(),
+            gpu: Arc::new(Mutex::new(None)),
+            runtime_job: None,
+            runtime_variant: crate::runtime::Variant::Cpu,
+            update: Arc::new(Mutex::new(None)),
+            desktop: None,
+            hwnd,
+            search_cache: None,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_sel: 0,
+            prompts: crate::prompts::load(),
+            prompt_new_name: String::new(),
+            prompt_new_text: String::new(),
+            fermion_child: None,
+            update_dismissed: false,
+            update_checking: false,
         };
+        // Background probes: GPU (badges, runtime pick) and update check.
+        {
+            let gpu = app.gpu.clone();
+            let ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let g = crate::sys::nvidia_gpu();
+                if let Ok(mut s) = gpu.lock() {
+                    *s = g;
+                }
+                ctx.request_repaint();
+            });
+        }
+        if app.settings.check_updates {
+            let up = app.update.clone();
+            let ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let r = crate::runtime::check_update();
+                if let Ok(mut s) = up.lock() {
+                    *s = r;
+                }
+                ctx.request_repaint();
+            });
+        }
+        app.runtime_variant = if cfg!(windows) && std::path::Path::new("C:\\Windows\\System32\\nvidia-smi.exe").exists() {
+            crate::runtime::Variant::Cuda
+        } else {
+            crate::runtime::Variant::Cpu
+        };
+        if app.settings.fermion_cmd.is_empty() && std::path::Path::new("C:\\fermion\\fermion.bat").exists() {
+            app.settings.fermion_cmd = "C:\\fermion\\fermion.bat serve neutrino-2".to_owned();
+        }
+        if app.settings.quick_hotkey || app.settings.tray_icon {
+            app.desktop = Some(crate::quick::setup(
+                cc.egui_ctx.clone(),
+                hwnd,
+                app.settings.quick_hotkey,
+                app.settings.tray_icon,
+            ));
+        }
         app.reload_extensions();
         app.refresh_partials();
         app.rag_enabled = !app.settings.embed_provider.is_empty()
@@ -302,6 +413,7 @@ impl LuxonApp {
             llama_bin: store::llama_bin(&self.settings.llama_bin),
             gpu_layers: self.settings.gpu_layers,
             ctx_size: self.settings.ctx_size,
+            kv_cache: self.settings.kv_cache.clone(),
             threads: self.settings.threads,
             log_dir: store::log_dir(),
             providers: self.providers.clone(),
@@ -552,8 +664,12 @@ impl LuxonApp {
     }
 
     fn submit(&mut self) {
-        if self.generating.is_some() {
+        if self.generating.is_some() || self.compaction.is_some() {
             return;
+        }
+        // `/name rest` expands a saved prompt.
+        if let Some(x) = crate::prompts::expand(&self.prompts, &self.input) {
+            self.input = x;
         }
         let text = self.input.trim().to_owned();
         if text.is_empty() && self.pending.is_empty() {
@@ -583,7 +699,166 @@ impl LuxonApp {
         let mut msg = Message::new(Role::User, text);
         msg.attachments = attachments;
         self.messages.push(msg);
+        self.search_cache = None;
+        let limit = self.context_limit() as f32;
+        if self.settings.auto_compact
+            && self.context_used() as f32 > limit * COMPACT_AT
+            && self.start_compaction(true)
+        {
+            return;
+        }
         self.start_generation();
+    }
+
+    // ---- context meter + compaction ----
+
+    /// GGUF header of a local model (cached).
+    fn gguf_info(&mut self, path: &str) -> Option<crate::gguf::GgufInfo> {
+        if !self.gguf_cache.contains_key(path) {
+            let info = crate::gguf::read(std::path::Path::new(path));
+            self.gguf_cache.insert(path.to_owned(), info);
+        }
+        self.gguf_cache.get(path).cloned().flatten()
+    }
+
+    /// Context window for the selected model, in tokens.
+    fn context_limit(&mut self) -> u32 {
+        let s = self.settings.clone();
+        if s.selected_provider.is_empty() || s.selected_model.is_empty() {
+            return 8192;
+        }
+        if s.selected_provider == "local" {
+            let train = self.gguf_info(&s.selected_model).map(|i| i.ctx_train).unwrap_or(0);
+            return if train > 0 { s.ctx_size.min(train) } else { s.ctx_size };
+        }
+        let base = self
+            .providers
+            .iter()
+            .find(|p| p.id == s.selected_provider)
+            .map(|p| p.base_url.clone())
+            .unwrap_or_default();
+        remote_context(&s.selected_model, &base)
+    }
+
+    /// Tokens the next request would use: the server's own count for the
+    /// last reply when we have it, plus an estimate for anything newer.
+    fn context_used(&self) -> u32 {
+        let idx = self.active_asst.min(self.assistants.len().saturating_sub(1));
+        let mut sys = est_text_tokens(&self.assistants[idx].instructions) + 60;
+        let live: Vec<&Message> = self.messages.iter().filter(|m| !m.compacted).collect();
+        for m in &live {
+            if m.summary {
+                sys += est_text_tokens(&m.text);
+            }
+        }
+        let anchor = live.iter().rposition(|m| m.role == Role::Assistant && m.prompt_tokens.is_some());
+        if let Some(a) = anchor {
+            let m = live[a];
+            let mut used = m.prompt_tokens.unwrap_or(0) + m.tokens.unwrap_or_else(|| est_tokens(m));
+            for m in &live[a + 1..] {
+                used += est_tokens(m);
+            }
+            return used;
+        }
+        sys + live.iter().filter(|m| !m.summary).map(|m| est_tokens(m)).sum::<u32>()
+    }
+
+    /// Fold everything except the last few messages into a summary. Returns
+    /// false when there is not enough to compact.
+    fn start_compaction(&mut self, then_generate: bool) -> bool {
+        if self.compaction.is_some() || self.generating.is_some() {
+            return false;
+        }
+        let live: Vec<usize> = (0..self.messages.len()).filter(|&i| !self.messages[i].compacted).collect();
+        if live.len() < KEEP_RECENT + 2 {
+            return false;
+        }
+        let upto = live[live.len() - KEEP_RECENT];
+        let fold: Vec<usize> = live.iter().copied().filter(|&i| i < upto).collect();
+        let mut transcript = String::new();
+        for &i in &fold {
+            let m = &self.messages[i];
+            let who = match (m.role, m.summary) {
+                (_, true) => "Earlier summary",
+                (Role::User, _) => "User",
+                (Role::Assistant, _) => "Assistant",
+                (Role::System, _) => "Note",
+            };
+            transcript.push_str(&format!("{who}: {}
+
+", m.content_text().trim()));
+        }
+        // Keep the transcript inside the model's own window.
+        let max_chars = (self.context_limit() as usize * 3).saturating_sub(4000).max(4000);
+        if transcript.len() > max_chars {
+            let cut = transcript.len() - max_chars;
+            let cut = (cut..transcript.len()).find(|&c| transcript.is_char_boundary(c)).unwrap_or(cut);
+            transcript = format!("[...older part trimmed...]\n{}", &transcript[cut..]);
+        }
+        let mut cfg = self.engine_config();
+        cfg.tools.clear();
+        cfg.tool_exec = None;
+        let engine = cfg.build(self.llama.clone());
+        let system = "You compress chat history. Summarize the conversation below so it can replace the original messages. \
+Keep facts, names, numbers, decisions, code identifiers, file names, open questions and the user's preferences. \
+Use short bullet points grouped by topic. Write only the summary, no preamble.";
+        let mut params = self.assistants[self.active_asst.min(self.assistants.len().saturating_sub(1))].parameters.clone();
+        params.temperature = 0.2;
+        params.max_tokens = 1500;
+        let gen = engine.start(system, &[Message::new(Role::User, transcript)], &params);
+        self.compaction = Some(Compaction { gen, upto, text: String::new(), then_generate });
+        self.gen_error = None;
+        true
+    }
+
+    fn poll_compaction(&mut self, ctx: &egui::Context) {
+        let Some(c) = self.compaction.as_mut() else { return };
+        let mut done = false;
+        let mut err: Option<String> = None;
+        loop {
+            match c.gen.rx.try_recv() {
+                Ok(GenEvent::Token(t)) => c.text.push_str(&t),
+                Ok(GenEvent::Done { .. }) => {
+                    done = true;
+                    break;
+                }
+                Ok(GenEvent::Error(e)) => {
+                    err = Some(e);
+                    break;
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if !done && err.is_none() {
+            ctx.request_repaint();
+            return;
+        }
+        let c = self.compaction.take().unwrap();
+        let (_, summary) = split_think(&c.text);
+        let summary = summary.trim().to_owned();
+        if err.is_none() && !summary.is_empty() {
+            let n = (0..c.upto.min(self.messages.len())).filter(|&i| !self.messages[i].compacted).count();
+            let upto = c.upto.min(self.messages.len());
+            for m in self.messages[..upto].iter_mut() {
+                m.compacted = true;
+            }
+            let mut sm = Message::new(Role::System, summary);
+            sm.summary = true;
+            self.messages.insert(c.upto.min(self.messages.len()), sm);
+            self.persist_active();
+            self.show_toast(format!("Compacted {n} earlier messages into a summary"));
+        } else {
+            let why = err.unwrap_or_else(|| "empty summary".into());
+            self.show_toast(format!("Couldn't compact: {}", truncate(&why, 80)));
+        }
+        if c.then_generate {
+            self.start_generation();
+        }
     }
 
     /// Push a fresh assistant placeholder and kick off streaming on the current
@@ -604,18 +879,32 @@ impl LuxonApp {
             system.push_str(&extra);
         }
         let params = self.assistants[idx].parameters.clone();
-        // History excludes the empty placeholder we just pushed.
-        let history = self.messages[..self.messages.len() - 1].to_vec();
+        // History excludes the empty placeholder we just pushed, compacted
+        // messages, and summaries (those go into the system prompt, since
+        // many chat templates refuse a system turn mid-conversation).
+        let upto = self.messages.len() - 1;
+        for m in self.messages[..upto].iter().filter(|m| m.summary && !m.compacted) {
+            system.push_str("\n\nSummary of the earlier part of this conversation:\n");
+            system.push_str(&m.text);
+        }
+        let history: Vec<Message> = self.messages[..upto]
+            .iter()
+            .filter(|m| !m.compacted && !m.summary)
+            .cloned()
+            .collect();
         let engine = self.current_engine();
         let gen = engine.start(&system, &history, &params);
         self.generating = Some(gen);
         self.gen_status = Some("starting...".to_owned());
+        self.gen_started = Some(std::time::Instant::now());
+        self.gen_raw.clear();
+        self.gen_prompt_tokens = None;
     }
 
     /// Regenerate the last assistant turn: drop trailing assistant messages
     /// back to the last user message, then stream a new reply.
     fn regenerate(&mut self) {
-        if self.generating.is_some() {
+        if self.generating.is_some() || self.compaction.is_some() {
             return;
         }
         while matches!(self.messages.last().map(|m| m.role), Some(Role::Assistant)) {
@@ -684,9 +973,27 @@ impl LuxonApp {
                     }
                     Ok(GenEvent::Token(t)) => {
                         self.gen_status = None;
+                        self.gen_raw.push_str(&t);
+                        let (think, answer) = split_think(&self.gen_raw);
+                        let secs = self.gen_started.map(|t| t.elapsed().as_secs_f32());
                         if let Some(last) = self.messages.last_mut() {
-                            last.text.push_str(&t);
+                            if let Some(th) = think {
+                                last.thinking = th;
+                            }
+                            last.text = answer;
+                            if !last.thinking.is_empty() && !last.text.is_empty() && last.think_secs.is_none() {
+                                last.think_secs = secs;
+                            }
                         }
+                    }
+                    Ok(GenEvent::Thinking(t)) => {
+                        self.gen_status = None;
+                        if let Some(last) = self.messages.last_mut() {
+                            last.thinking.push_str(&t);
+                        }
+                    }
+                    Ok(GenEvent::Usage { prompt_tokens }) => {
+                        self.gen_prompt_tokens = Some(prompt_tokens);
                     }
                     Ok(GenEvent::Done { tokens, tok_per_sec }) => {
                         done_counts = Some((tokens, tok_per_sec));
@@ -718,15 +1025,25 @@ impl LuxonApp {
             }
         }
         if let Some((tokens, tps)) = done_counts {
+            let secs = self.gen_started.map(|t| t.elapsed().as_secs_f32());
+            let pt = self.gen_prompt_tokens;
             if let Some(last) = self.messages.last_mut() {
                 last.tokens = Some(tokens);
                 last.tokens_per_sec = Some(tps);
+                last.prompt_tokens = pt;
+                if !last.thinking.is_empty() && last.think_secs.is_none() {
+                    last.think_secs = secs;
+                }
+                if last.text.trim().is_empty() && !last.thinking.is_empty() {
+                    last.text = "_(The model used its whole token budget thinking. Raise max_tokens in Settings > Model Parameters, or ask again.)_".to_owned();
+                }
             }
         }
 
         if finished {
             self.generating = None;
             self.gen_status = None;
+            self.search_cache = None;
             self.persist_active();
         } else if self.generating.is_some() {
             // keep the UI animating while tokens arrive
@@ -751,6 +1068,11 @@ impl LuxonApp {
             self.model_picker(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
+                if !self.messages.is_empty()
+                    && th::icon_button(ui, "\u{2193}", "Export chat as Markdown").clicked()
+                {
+                    self.export_markdown();
+                }
                 let title = self
                     .active
                     .as_ref()
@@ -956,7 +1278,7 @@ impl LuxonApp {
         if nav_row(ui, Lead::Icon("\u{270F}"), "New Chat", "Ctrl N", None, false).clicked() {
             self.new_thread();
         }
-        if nav_row(ui, Lead::Icon("\u{1F50D}"), "Search", "Ctrl K", None, self.search_open).clicked() {
+        if nav_row(ui, Lead::Icon("\u{1F50D}"), "Search", "Ctrl F", None, self.search_open).clicked() {
             self.search_open = !self.search_open;
             self.focus_search = self.search_open;
             if !self.search_open {
@@ -1007,10 +1329,31 @@ impl LuxonApp {
         section_label(ui, "Chats");
 
         let f = self.thread_filter.trim().to_lowercase();
+        if !f.is_empty() && self.search_cache.is_none() {
+            // Full-text index: every thread's messages, lowercased (built once
+            // per search session; cleared when messages change).
+            self.search_cache = Some(
+                self.threads
+                    .iter()
+                    .map(|t| {
+                        let body: String = store::load_messages(&t.id)
+                            .iter()
+                            .map(|m| m.text.to_lowercase())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        (t.id.clone(), body)
+                    })
+                    .collect(),
+            );
+        }
+        let cache = self.search_cache.as_ref();
+        let in_body = |id: &str| {
+            cache.map_or(false, |c| c.iter().any(|(tid, body)| tid == id && body.contains(&f)))
+        };
         let list: Vec<(String, String)> = self
             .threads
             .iter()
-            .filter(|t| f.is_empty() || t.title.to_lowercase().contains(&f))
+            .filter(|t| f.is_empty() || t.title.to_lowercase().contains(&f) || in_body(&t.id))
             .map(|t| (t.id.clone(), t.title.clone()))
             .collect();
 
@@ -1152,6 +1495,12 @@ impl LuxonApp {
     /// Stop the in-flight generation: dropping the receiver makes the worker
     /// thread's next send fail, which ends the stream.
     fn stop_generation(&mut self) {
+        if let Some(c) = self.compaction.take() {
+            if c.then_generate {
+                self.start_generation();
+                return;
+            }
+        }
         if self.generating.take().is_some() {
             self.gen_status = None;
             if let Some(last) = self.messages.last_mut() {
@@ -1179,6 +1528,16 @@ impl LuxonApp {
         let mut send = false;
         let mut stop = false;
         let mut pick = false;
+        let mut compact = false;
+        let used = self.context_used() + est_text_tokens(&self.input);
+        let limit = self.context_limit().max(1);
+        // `/command` suggestions from saved prompts.
+        let sugg: Vec<crate::prompts::Prompt> =
+            crate::prompts::suggestions(&self.prompts, &self.input).into_iter().cloned().collect();
+        let tab_fill = focused
+            && !sugg.is_empty()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
+        let mut fill: Option<String> = if tab_fill { Some(sugg[0].name.clone()) } else { None };
         let ntools = self.mcp.all_tools().len() + ext::builtin_tool_defs(&self.enabled_builtins()).len();
         // Drag-and-drop anywhere in the window attaches the files.
         let (dropped, hovering) = ui.ctx().input(|i| {
@@ -1226,6 +1585,28 @@ impl LuxonApp {
                             self.attach_err = None;
                         }
                     });
+                }
+                if !sugg.is_empty() {
+                    egui::Frame::new()
+                        .fill(p.raised)
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            for (i, pr) in sugg.iter().take(6).enumerate() {
+                                let first: String = pr.text.lines().next().unwrap_or("").chars().take(70).collect();
+                                let r = ui.horizontal(|ui| {
+                                    let r = ui.selectable_label(i == 0, egui::RichText::new(format!("/{}", pr.name)).monospace().size(13.0));
+                                    ui.label(egui::RichText::new(first).size(12.0).color(p.muted));
+                                    r
+                                });
+                                if r.inner.clicked() {
+                                    fill = Some(pr.name.clone());
+                                }
+                            }
+                            ui.label(egui::RichText::new("Tab to pick \u{00B7} type text after the command \u{00B7} Enter sends").size(11.0).color(p.muted));
+                        });
+                    ui.add_space(4.0);
                 }
                 let hint = if hovering {
                     "Drop to attach"
@@ -1276,6 +1657,45 @@ impl LuxonApp {
                                 send = true;
                             }
                         }
+                        ui.add_space(6.0);
+                        // Context meter: how full the model's window is.
+                        let frac = used as f32 / limit as f32;
+                        let color = if frac >= 1.0 {
+                            p.err
+                        } else if frac >= COMPACT_AT {
+                            p.warn
+                        } else {
+                            p.muted
+                        };
+                        let tip = format!(
+                            "About {} of {} tokens in this chat's context window.\n\
+                             The model re-reads the whole chat each turn. {}",
+                            used,
+                            limit,
+                            if self.settings.auto_compact {
+                                "At 80% luxon summarizes older messages automatically."
+                            } else {
+                                "Auto-compact is off (Settings > Engine)."
+                            }
+                        );
+                        ui.label(egui::RichText::new(format!("{} / {}", fmt_k(used), fmt_k(limit))).size(12.0).color(color))
+                            .on_hover_text(tip.clone());
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(54.0, 5.0), egui::Sense::hover());
+                        let painter = ui.painter();
+                        painter.rect_filled(rect, 2.5, p.border);
+                        let mut fill = rect;
+                        fill.set_width((rect.width() * frac.clamp(0.0, 1.0)).max(3.0));
+                        painter.rect_filled(fill, 2.5, if color == p.muted { p.accent } else { color });
+                        resp.on_hover_text(tip);
+                        if !busy
+                            && frac > 0.3
+                            && self.messages.iter().filter(|m| !m.compacted).count() >= KEEP_RECENT + 2
+                            && ghost_button(ui, "Compact", p.muted)
+                                .on_hover_text("Summarize older messages now to free up context")
+                                .clicked()
+                        {
+                            compact = true;
+                        }
                     });
                 });
                 if enter && !busy {
@@ -1286,6 +1706,18 @@ impl LuxonApp {
                     resp.request_focus();
                 }
             });
+        if let Some(name) = fill {
+            self.input = format!("/{name} ");
+            let id = egui::Id::new("composer_input");
+            if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
+                let c = egui::text::CCursor::new(self.input.chars().count());
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::one(c)));
+                st.store(ui.ctx(), id);
+            }
+        }
+        if compact && !self.start_compaction(false) {
+            self.show_toast("Not enough messages to compact yet");
+        }
         if pick {
             self.pick_attachments();
         }
@@ -1333,7 +1765,7 @@ impl LuxonApp {
     }
 
     fn chat(&mut self, ui: &mut egui::Ui) {
-        let busy = self.generating.is_some();
+        let busy = self.generating.is_some() || self.compaction.is_some();
         let pal = th::ui_palette(ui);
 
         // New chat: Jan's centered greeting with the composer right under it.
@@ -1388,6 +1820,38 @@ impl LuxonApp {
                     ui.add_space(8.0);
                     let count = self.messages.len();
                     for idx in 0..count {
+                        if self.messages[idx].compacted && !self.show_compacted {
+                            if idx == 0 || !self.messages[idx - 1].compacted {
+                                let n = self.messages[idx..].iter().take_while(|m| m.compacted).count();
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("{n} earlier messages are folded into the summary below"))
+                                            .size(12.0)
+                                            .color(pal.muted),
+                                    );
+                                    if ghost_button(ui, "Show", pal.accent).clicked() {
+                                        self.show_compacted = true;
+                                    }
+                                });
+                                ui.add_space(th::space::S2);
+                            }
+                            continue;
+                        }
+                        if self.messages[idx].compacted
+                            && (idx == 0 || !self.messages[idx - 1].compacted)
+                        {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("Compacted messages (not sent to the model)").size(12.0).color(pal.muted));
+                                if ghost_button(ui, "Hide", pal.accent).clicked() {
+                                    self.show_compacted = false;
+                                }
+                            });
+                        }
+                        if self.messages[idx].compacted {
+                            ui.set_opacity(0.45);
+                        } else {
+                            ui.set_opacity(1.0);
+                        }
                         let role = self.messages[idx].role;
                         let is_last = idx + 1 == count;
                         let empty = self.messages[idx].text.is_empty();
@@ -1433,6 +1897,24 @@ impl LuxonApp {
                                     );
                                 }
                             }
+                            Role::System if self.messages[idx].summary => {
+                                egui::Frame::new()
+                                    .fill(p.surface)
+                                    .stroke(egui::Stroke::new(1.0, p.border))
+                                    .corner_radius(egui::CornerRadius::same(10))
+                                    .inner_margin(egui::Margin::symmetric(12, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        egui::CollapsingHeader::new(
+                                            egui::RichText::new("\u{1F5DC} Summary of earlier messages").size(13.0).color(p.muted),
+                                        )
+                                        .id_salt(("summary", self.messages[idx].id.clone()))
+                                        .default_open(false)
+                                        .show(ui, |ui| {
+                                            crate::markdown::render(ui, &text);
+                                        });
+                                    });
+                            }
                             Role::System => {
                                 ui.vertical_centered(|ui| {
                                     ui.label(
@@ -1441,6 +1923,29 @@ impl LuxonApp {
                                 });
                             }
                             Role::Assistant => {
+                                let thinking = self.messages[idx].thinking.clone();
+                                let live = is_last && busy;
+                                if !thinking.is_empty() {
+                                    let label = match self.messages[idx].think_secs {
+                                        Some(s) if !(live && empty) => format!("\u{1F4A1} Thought for {}", fmt_secs(s)),
+                                        _ => "\u{1F4A1} Thinking...".to_owned(),
+                                    };
+                                    egui::CollapsingHeader::new(egui::RichText::new(label).size(13.0).color(p.muted))
+                                        .id_salt(("think", self.messages[idx].id.clone()))
+                                        .default_open(false)
+                                        .open(if live && empty { Some(true) } else { None })
+                                        .show(ui, |ui| {
+                                            egui::ScrollArea::vertical()
+                                                .id_salt(("think_scroll", idx))
+                                                .max_height(260.0)
+                                                .stick_to_bottom(live)
+                                                .show(ui, |ui| {
+                                                    ui.label(egui::RichText::new(&thinking).size(13.0).color(p.muted));
+                                                });
+                                        });
+                                    ui.add_space(4.0);
+                                }
+                                let empty = empty && thinking.is_empty();
                                 if empty && busy {
                                     let st = self
                                         .gen_status
@@ -1494,6 +1999,13 @@ impl LuxonApp {
                             }
                         }
                         ui.add_space(th::space::S4);
+                    }
+                    ui.set_opacity(1.0);
+                    if self.compaction.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(egui::RichText::new("Summarizing earlier messages to free up context...").italics().color(pal.muted));
+                        });
                     }
                   });
                 });
@@ -1808,12 +2320,19 @@ impl LuxonApp {
                         ui.add_space(4.0);
                     }
                     let dir = store::models_dir(&self.settings.models_dir);
+                    let vram = self.vram_bytes();
                     for f in &files {
                         let have = hub::local_path(&dir, &id, &f.filename).exists();
                         ui.horizontal(|ui| {
                             let gb = f.size as f64 / 1_073_741_824.0;
                             let label = if f.size > 0 {
-                                format!("{}  ({:.2} GB)", f.filename, gb)
+                                let fit = match vram {
+                                    Some(v) if !hub::is_mmproj(&f.filename) => {
+                                        format!("  \u{00B7} {}", crate::gguf::fit_by_size(f.size, v).label())
+                                    }
+                                    _ => String::new(),
+                                };
+                                format!("{}  ({:.2} GB){}", f.filename, gb, fit)
                             } else {
                                 f.filename.clone()
                             };
@@ -1901,6 +2420,7 @@ impl LuxonApp {
                             (SettingsTab::Appearance, "\u{1F3A8}", "Appearance"),
                             (SettingsTab::Assistant, "\u{1F464}", "Assistants"),
                             (SettingsTab::Parameters, "\u{1F39A}", "Model Parameters"),
+                            (SettingsTab::Prompts, "/", "Prompts"),
                             (SettingsTab::Engine, "\u{1F527}", "Engine"),
                             (SettingsTab::Server, "\u{1F310}", "Local API Server"),
                             (SettingsTab::Logs, "\u{1F4C4}", "Logs"),
@@ -1988,7 +2508,10 @@ impl LuxonApp {
                         centered(ui, 780.0, |ui| match self.tab {
                             SettingsTab::General => self.tab_general(ui),
                             SettingsTab::Appearance => self.tab_appearance(ui),
-                            SettingsTab::Provider => self.tab_provider(ui),
+                            SettingsTab::Provider => {
+                                self.tab_provider(ui);
+                                self.fermion_card(ui);
+                            }
                             SettingsTab::Models => self.tab_models(ui),
                             SettingsTab::Parameters => self.tab_parameters(ui),
                             SettingsTab::Assistant => self.tab_assistant(ui),
@@ -1998,6 +2521,7 @@ impl LuxonApp {
                             SettingsTab::Logs => self.tab_logs(ui),
                             SettingsTab::About => self.tab_about(ui),
                             SettingsTab::Extensions => self.tab_extensions(ui),
+                            SettingsTab::Prompts => self.tab_prompts(ui),
                         });
                         ui.add_space(24.0);
                     });
@@ -2038,11 +2562,14 @@ impl LuxonApp {
                 store::save_settings(&self.settings);
             }
         });
+        self.desktop_card(ui);
         th::card(ui, |ui| {
             th::card_header(ui, "Keyboard shortcuts", |_| {});
             let rows = [
                 ("Ctrl N", "New chat"),
-                ("Ctrl K", "Search chats"),
+                ("Ctrl K", "Command palette"),
+                ("Ctrl F", "Search chats"),
+                ("/name", "Use a saved prompt"),
                 ("Ctrl B", "Show / hide sidebar"),
                 ("Ctrl ,", "Open / close settings"),
                 ("Enter", "Send message"),
@@ -2065,6 +2592,118 @@ impl LuxonApp {
                 });
             }
         });
+    }
+
+    fn tab_prompts(&mut self, ui: &mut egui::Ui) {
+        let pal = th::ui_palette(ui);
+        page_title(
+            ui,
+            "Prompts",
+            "Saved prompts you can run by typing /name in the composer. {{input}} is replaced with the text after the command.",
+        );
+        let mut remove: Option<usize> = None;
+        let mut changed = false;
+        th::card(ui, |ui| {
+            th::card_header(ui, "Saved prompts", |ui| {
+                if th::secondary_button(ui, "Reset to defaults").clicked() {
+                    self.prompts = crate::prompts::defaults();
+                    changed = true;
+                }
+            });
+            if self.prompts.is_empty() {
+                ui.label(th::muted(ui, "No saved prompts yet."));
+            }
+            for i in 0..self.prompts.len() {
+                if i > 0 {
+                    th::divider(ui);
+                }
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("/{}", self.prompts[i].name)).monospace().color(pal.accent));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if th::icon_button(ui, "\u{2715}", "Delete").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                });
+                if ui
+                    .add(
+                        egui::TextEdit::multiline(&mut self.prompts[i].text)
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY),
+                    )
+                    .lost_focus()
+                {
+                    changed = true;
+                }
+            }
+        });
+        th::card(ui, |ui| {
+            th::card_header(ui, "New prompt", |_| {});
+            ui.horizontal(|ui| {
+                ui.label("/");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.prompt_new_name)
+                        .hint_text("name")
+                        .desired_width(180.0),
+                );
+            });
+            ui.add(
+                egui::TextEdit::multiline(&mut self.prompt_new_text)
+                    .hint_text("Prompt text. Use {{input}} where the typed text should go.")
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY),
+            );
+            let name = crate::prompts::slug(&self.prompt_new_name);
+            let ok = !name.is_empty() && !self.prompt_new_text.trim().is_empty();
+            if th::primary_button(ui, ok, "Add prompt").clicked() && ok {
+                self.prompts.retain(|p| p.name != name);
+                self.prompts.push(crate::prompts::Prompt { name, text: self.prompt_new_text.trim().to_string() });
+                self.prompt_new_name.clear();
+                self.prompt_new_text.clear();
+                changed = true;
+            }
+        });
+        if let Some(i) = remove {
+            self.prompts.remove(i);
+            changed = true;
+        }
+        if changed {
+            crate::prompts::save(&self.prompts);
+        }
+    }
+
+    fn desktop_card(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+        let label = self.desktop.as_ref().map(|d| d.hotkey_label.clone()).unwrap_or_default();
+        let err = self.desktop.as_ref().and_then(|d| d.hotkey_error.clone());
+        th::card(ui, |ui| {
+            th::card_header(ui, "Desktop", |_| {});
+            let desc = if !label.is_empty() {
+                format!("Press {label} anywhere to open a fresh chat. Takes effect after restart.")
+            } else if let Some(e) = &err {
+                format!("Could not register the shortcut: {e}")
+            } else {
+                "Open a fresh chat from anywhere with Alt+Space. Takes effect after restart.".to_string()
+            };
+            th::card_item(ui, "Quick ask shortcut", &desc, |ui| {
+                changed |= th::toggle(ui, &mut self.settings.quick_hotkey).changed();
+            });
+            th::divider(ui);
+            th::card_item(ui, "Tray icon", "Show luxon in the system tray. Takes effect after restart.", |ui| {
+                changed |= th::toggle(ui, &mut self.settings.tray_icon).changed();
+            });
+            th::divider(ui);
+            th::card_item(ui, "Close to tray", "The close button hides the window instead of quitting. Quit from the tray menu.", |ui| {
+                changed |= th::toggle(ui, &mut self.settings.close_to_tray).changed();
+            });
+            th::divider(ui);
+            th::card_item(ui, "Check for updates", "Look for a newer luxon release on GitHub at startup.", |ui| {
+                changed |= th::toggle(ui, &mut self.settings.check_updates).changed();
+            });
+        });
+        if changed {
+            store::save_settings(&self.settings);
+        }
     }
 
     fn tab_extensions(&mut self, ui: &mut egui::Ui) {
@@ -2393,7 +3032,7 @@ impl LuxonApp {
             let note = if local {
                 "This is a local server, so a key is optional."
             } else {
-                "Stored on this machine in providers.json and only sent to this provider."
+                "Encrypted on this machine with Windows DPAPI (only your Windows account can read it) and only sent to this provider."
             };
             ui.label(th::muted(ui, note));
             ui.add_space(8.0);
@@ -3084,7 +3723,8 @@ impl LuxonApp {
             for (name, path, size_bytes) in rows {
                 let is_sel = path == selected;
                 let gb = size_bytes as f64 / 1_073_741_824.0;
-                let label = format!("{}  ({:.2} GB)", name, gb);
+                let fit = self.fit_label(size_bytes);
+                let label = format!("{}  ({:.2} GB){}", name, gb, fit);
                 ui.horizontal(|ui| {
                     if ui.selectable_label(is_sel, label).clicked() {
                         pick = Some(path.clone());
@@ -3279,27 +3919,179 @@ impl LuxonApp {
     }
 
     fn tab_engine(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Local Engine");
-        ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new(
-                "Local inference (mistral.rs + llama.cpp) lands in M2b/M2c. \
-                 These knobs apply to the local GGUF backend.",
-            )
-            .weak(),
-        );
-        ui.add_space(8.0);
-        let s = &mut self.settings;
+        let pal = th::ui_palette(ui);
+        page_title(ui, "Engine", "How local GGUF models run: the llama.cpp runtime, context size and memory.");
         let mut changed = false;
-        changed |= ui
-            .add(egui::Slider::new(&mut s.ctx_size, 512..=131072).text("context size"))
-            .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut s.gpu_layers, -1..=100).text("gpu layers (-1 = all)"))
-            .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut s.threads, -1..=64).text("threads (-1 = auto)"))
-            .changed();
+
+        // ---- Runtime ----
+        let bin = store::llama_bin(&self.settings.llama_bin);
+        let have = bin.exists();
+        let mut install = false;
+        let mut cancel = false;
+        th::card(ui, |ui| {
+            th::card_header(ui, "llama.cpp runtime", |_| {});
+            let desc = if have {
+                format!("Installed: {}", bin.display())
+            } else {
+                "Not installed. Download the build for your hardware (about 200 MB for CUDA).".to_string()
+            };
+            th::card_item(ui, "Build", &desc, |ui| {
+                egui::ComboBox::from_id_salt("rt_variant")
+                    .selected_text(self.runtime_variant.label())
+                    .show_ui(ui, |ui| {
+                        for v in crate::runtime::Variant::ALL {
+                            ui.selectable_value(&mut self.runtime_variant, v, v.label());
+                        }
+                    });
+            });
+            if let Some(job) = &self.runtime_job {
+                th::divider(ui);
+                let stage = job.stage.lock().map(|g| g.clone()).unwrap_or_default();
+                ui.label(th::muted(ui, stage));
+                let done = job.done_bytes.load(std::sync::atomic::Ordering::Relaxed);
+                let bar = egui::ProgressBar::new(job.fraction().unwrap_or(0.0))
+                    .text(format!("{:.0} MB", done as f64 / 1_048_576.0));
+                ui.add(bar);
+                if th::secondary_button(ui, "Cancel").clicked() {
+                    cancel = true;
+                }
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+            } else {
+                th::divider(ui);
+                ui.horizontal(|ui| {
+                    let label = if have { "Download latest" } else { "Download" };
+                    if th::primary_button(ui, true, label).clicked() {
+                        install = true;
+                    }
+                    ui.label(th::muted(ui, "From github.com/ggml-org/llama.cpp releases."));
+                });
+            }
+        });
+        if install {
+            self.runtime_job = Some(crate::runtime::start_install(self.runtime_variant, store::data_root()));
+        }
+        if cancel {
+            if let Some(j) = &self.runtime_job {
+                j.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        // ---- Context ----
+        let local = self.settings.selected_provider == "local" && !self.settings.selected_model.is_empty();
+        let info = if local { self.gguf_info(&self.settings.selected_model.clone()) } else { None };
+        let vram = self.vram_bytes();
+        let gpu = self.gpu.lock().ok().and_then(|g| g.clone());
+        let mut fit_max: Option<u32> = None;
+        th::card(ui, |ui| {
+            th::card_header(ui, "Context", |_| {});
+            let train = info.as_ref().map(|i| i.ctx_train).filter(|&c| c > 0).unwrap_or(131072);
+            let desc = match &info {
+                Some(i) => format!("Tokens the model can see at once. This model was trained for up to {}.", fmt_k(i.ctx_train)),
+                None => "Tokens the model can see at once. Pick a local model to see its limit.".to_string(),
+            };
+            th::card_item(ui, "Context size", &desc, |ui| {
+                let max = train.max(2048);
+                changed |= ui
+                    .add(egui::Slider::new(&mut self.settings.ctx_size, 2048..=max).logarithmic(true).step_by(1024.0))
+                    .changed();
+            });
+            th::divider(ui);
+            th::card_item(
+                ui,
+                "KV cache type",
+                "q8_0 halves the memory the context uses with almost no quality loss; q4_0 quarters it.",
+                |ui| {
+                    egui::ComboBox::from_id_salt("kv_type")
+                        .selected_text(self.settings.kv_cache.clone())
+                        .show_ui(ui, |ui| {
+                            for k in ["f16", "q8_0", "q4_0"] {
+                                changed |= ui.selectable_value(&mut self.settings.kv_cache, k.to_string(), k).changed();
+                            }
+                        });
+                },
+            );
+            if let Some(i) = &info {
+                th::divider(ui);
+                let kv = i.kv_bytes(self.settings.ctx_size, &self.settings.kv_cache);
+                let need = i.file_bytes + kv + 700 * 1_048_576;
+                let gb = |b: u64| b as f64 / 1_073_741_824.0;
+                let line = match vram {
+                    Some(v) => format!(
+                        "Model {:.1} GB + context {:.1} GB + buffers 0.7 GB = {:.1} GB of {:.1} GB VRAM",
+                        gb(i.file_bytes), gb(kv), gb(need), gb(v)
+                    ),
+                    None => format!("Model {:.1} GB + context {:.1} GB (no NVIDIA GPU found)", gb(i.file_bytes), gb(kv)),
+                };
+                let over = vram.map_or(false, |v| need > v);
+                th::card_item(ui, "Memory estimate", &line, |ui| {
+                    if let Some(v) = vram {
+                        let extra = store::find_mmproj(&self.settings.selected_model)
+                            .and_then(|m| std::fs::metadata(m).ok())
+                            .map(|m| m.len())
+                            .unwrap_or(0);
+                        let m = i.max_ctx_for(v, extra, &self.settings.kv_cache);
+                        if th::secondary_button(ui, &format!("Max that fits ({})", fmt_k(m))).clicked() && m >= 2048 {
+                            fit_max = Some(m);
+                        }
+                    }
+                });
+                if over {
+                    ui.label(egui::RichText::new("Won't fit fully on the GPU: expect slower replies, or lower the context / use q8_0.").color(pal.warn).size(12.0));
+                }
+            }
+            th::divider(ui);
+            th::card_item(
+                ui,
+                "Auto-compact",
+                "When a chat reaches 80% of the context, summarize older messages so it can keep going.",
+                |ui| {
+                    changed |= th::toggle(ui, &mut self.settings.auto_compact).changed();
+                },
+            );
+        });
+        if let Some(m) = fit_max {
+            self.settings.ctx_size = m;
+            changed = true;
+        }
+
+        // ---- Hardware ----
+        th::card(ui, |ui| {
+            th::card_header(ui, "Hardware", |_| {});
+            let gdesc = match &gpu {
+                Some(g) => format!("{}: {} / {} MB in use", g.name, g.used_mb, g.total_mb),
+                None => "No NVIDIA GPU detected.".to_string(),
+            };
+            th::card_item(ui, "GPU layers", &format!("-1 puts every layer on the GPU. {gdesc}"), |ui| {
+                changed |= ui.add(egui::Slider::new(&mut self.settings.gpu_layers, -1..=100)).changed();
+            });
+            th::divider(ui);
+            th::card_item(ui, "CPU threads", "-1 picks automatically.", |ui| {
+                changed |= ui.add(egui::Slider::new(&mut self.settings.threads, -1..=64)).changed();
+            });
+            th::divider(ui);
+            th::card_item(
+                ui,
+                "Unload when idle",
+                "Stop the local model after this many idle minutes to free VRAM (0 = never).",
+                |ui| {
+                    changed |= ui.add(egui::Slider::new(&mut self.settings.unload_after_min, 0..=120).suffix(" min")).changed();
+                },
+            );
+            th::divider(ui);
+            let running = self.llama.lock().map(|mut l| l.is_running()).unwrap_or(false);
+            th::card_item(
+                ui,
+                "Loaded model",
+                if running { "llama-server is running." } else { "Nothing loaded." },
+                |ui| {
+                    if running && th::secondary_button(ui, "Unload now").clicked() {
+                        if let Ok(mut l) = self.llama.lock() {
+                            l.stop();
+                        }
+                    }
+                },
+            );
+        });
         if changed {
             store::save_settings(&self.settings);
         }
@@ -3699,15 +4491,371 @@ impl LuxonApp {
     }
 
     fn tab_about(&mut self, ui: &mut egui::Ui) {
-        ui.heading("About luxon");
-        ui.add_space(8.0);
-        ui.label(format!("version {}", env!("CARGO_PKG_VERSION")));
-        ui.label("A tiny native local-LLM chat app. Pure Rust.");
-        ui.add_space(6.0);
-        ui.hyperlink_to(
-            "github.com/nikhilsaps/luxon",
-            "https://github.com/nikhilsaps/luxon",
-        );
+        let pal = th::ui_palette(ui);
+        page_title(ui, "About luxon", "A tiny native local-LLM chat app. Pure Rust.");
+        let upd = self.update.lock().ok().and_then(|g| g.clone());
+        let mut check = false;
+        th::card(ui, |ui| {
+            th::card_header(ui, "Version", |_| {});
+            let desc = match &upd {
+                Some((tag, _)) => format!("{tag} is available."),
+                None if self.update_checking => "Checking...".to_string(),
+                None => "You're on the latest release (as of the last check).".to_string(),
+            };
+            th::card_item(ui, &format!("luxon {}", env!("CARGO_PKG_VERSION")), &desc, |ui| {
+                if let Some((_, url)) = &upd {
+                    ui.hyperlink_to(egui::RichText::new("Get it \u{2197}").color(pal.accent), url);
+                } else if th::secondary_button(ui, "Check now").clicked() {
+                    check = true;
+                }
+            });
+            th::divider(ui);
+            th::card_item(ui, "Source", "MIT licensed.", |ui| {
+                ui.hyperlink_to("github.com/nikhilsaps/luxon", "https://github.com/nikhilsaps/luxon");
+            });
+        });
+        if check {
+            self.spawn_update_check(ui.ctx().clone());
+        }
+    }
+
+    // ---- M9 helpers ----
+
+    fn vram_bytes(&self) -> Option<u64> {
+        self.gpu.lock().ok().and_then(|g| g.as_ref().map(|g| g.total_mb * 1_048_576))
+    }
+
+    fn fit_label(&self, size: u64) -> String {
+        match self.vram_bytes() {
+            Some(v) => format!("  \u{00B7} {}", crate::gguf::fit_by_size(size, v).label()),
+            None => String::new(),
+        }
+    }
+
+    fn spawn_update_check(&mut self, ctx: egui::Context) {
+        self.update_checking = true;
+        self.update_dismissed = false;
+        let slot = self.update.clone();
+        std::thread::spawn(move || {
+            let r = crate::runtime::check_update();
+            if let Ok(mut g) = slot.lock() {
+                *g = r;
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn update_banner(&mut self, ui: &mut egui::Ui) {
+        if self.update_dismissed {
+            return;
+        }
+        let Some((tag, url)) = self.update.lock().ok().and_then(|g| g.clone()) else { return };
+        let pal = th::ui_palette(ui);
+        let mut close = false;
+        egui::Panel::top("update_banner")
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(pal.accent_weak).inner_margin(egui::Margin::symmetric(14, 6)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("luxon {tag} is out.")).color(pal.text));
+                    ui.hyperlink_to("Download", &url);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if th::icon_button(ui, "\u{2715}", "Dismiss").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+        if close {
+            self.update_dismissed = true;
+        }
+    }
+
+    /// Runtime download finished: point the engine at the new llama-server.
+    fn runtime_poll(&mut self) {
+        let Some(job) = &self.runtime_job else { return };
+        if !job.finished.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let res = job.result.lock().ok().and_then(|mut g| g.take());
+        self.runtime_job = None;
+        match res {
+            Some(Ok(path)) => {
+                self.settings.llama_bin = path.display().to_string();
+                store::save_settings(&self.settings);
+                if let Ok(mut l) = self.llama.lock() {
+                    l.stop();
+                }
+                self.show_toast("llama.cpp runtime installed");
+            }
+            Some(Err(e)) => self.show_toast(format!("Runtime download failed: {}", truncate(&e, 80))),
+            None => {}
+        }
+    }
+
+    /// Hotkey/tray flags, close-to-tray and the idle unload timer.
+    fn desktop_poll(&mut self, ctx: &egui::Context) {
+        let flags = self.desktop.as_ref().map(|d| d.flags.clone());
+        if let Some(f) = &flags {
+            if f.quick.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.view = View::Chat;
+                self.new_thread();
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new("composer_input")));
+            }
+        }
+        let tray = self.desktop.as_ref().map_or(false, |d| d.tray_ok);
+        if self.settings.close_to_tray && tray && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if let Some(h) = self.hwnd {
+                crate::sys::hide_window(h);
+            }
+        }
+        let mins = self.settings.unload_after_min as u64;
+        if mins > 0 && self.generating.is_none() && self.compaction.is_none() {
+            if let Ok(mut l) = self.llama.lock() {
+                if let Some(idle) = l.idle_secs() {
+                    if idle >= mins * 60 && !self.server.is_running() {
+                        l.stop();
+                    } else {
+                        ctx.request_repaint_after(std::time::Duration::from_secs(30));
+                    }
+                }
+            }
+        }
+    }
+
+    fn export_markdown(&mut self) {
+        let title = self
+            .active
+            .as_ref()
+            .and_then(|id| self.threads.iter().find(|t| &t.id == id))
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| "chat".to_string());
+        let mut md = format!("# {title}\n\n");
+        for m in &self.messages {
+            if m.summary {
+                md.push_str(&format!("> **Summary of earlier messages**\n>\n> {}\n\n", m.text.replace('\n', "\n> ")));
+                continue;
+            }
+            let who = match m.role {
+                Role::User => "You",
+                Role::Assistant => "Assistant",
+                _ => continue,
+            };
+            md.push_str(&format!("**{who}:**\n\n{}\n\n", m.text.trim()));
+        }
+        let fname: String = title
+            .chars()
+            .map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' })
+            .collect::<String>()
+            .trim()
+            .to_string();
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("{}.md", if fname.is_empty() { "chat" } else { &fname }))
+            .add_filter("Markdown", &["md"])
+            .save_file()
+        {
+            match std::fs::write(&path, md) {
+                Ok(_) => self.show_toast("Chat exported"),
+                Err(e) => self.show_toast(format!("Export failed: {e}")),
+            }
+        }
+    }
+
+    /// Start/stop the bundled Fermion server from its provider page.
+    fn fermion_card(&mut self, ui: &mut egui::Ui) {
+        let is_fermion = self
+            .prov_sel
+            .as_ref()
+            .and_then(|id| self.providers.iter().find(|p| &p.id == id))
+            .map_or(false, |p| p.name == "Fermion");
+        if !is_fermion {
+            return;
+        }
+        let running = match &mut self.fermion_child {
+            Some(c) => matches!(c.try_wait(), Ok(None)),
+            None => false,
+        };
+        if !running {
+            self.fermion_child = None;
+        }
+        let mut start = false;
+        let mut stop = false;
+        let mut changed = false;
+        th::card(ui, |ui| {
+            th::card_header(ui, "Local Fermion server", |_| {});
+            ui.label(th::muted(ui, "Command that starts Fermion's OpenAI server on port 8000. luxon stops it when it exits."));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 90.0).max(160.0);
+                changed |= ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.settings.fermion_cmd)
+                            .hint_text("C:\\fermion\\fermion.bat serve neutrino-2")
+                            .desired_width(w),
+                    )
+                    .changed();
+                if running {
+                    if th::secondary_button(ui, "Stop").clicked() {
+                        stop = true;
+                    }
+                } else if th::primary_button(ui, !self.settings.fermion_cmd.trim().is_empty(), "Start").clicked() {
+                    start = true;
+                }
+            });
+            if running {
+                ui.label(th::muted(ui, "Running. The first load takes a minute; press Test connection above once it's up."));
+            }
+        });
+        if changed {
+            store::save_settings(&self.settings);
+        }
+        if stop {
+            if let Some(mut c) = self.fermion_child.take() {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/F", "/T", "/PID", &c.id().to_string()])
+                    .status();
+                let _ = c.wait();
+            }
+        }
+        if start {
+            let mut cmd = std::process::Command::new("cmd");
+            cmd.args(["/C", self.settings.fermion_cmd.trim()]);
+            crate::sys::no_window(&mut cmd);
+            let log = store::log_dir();
+            let _ = std::fs::create_dir_all(&log);
+            if let Ok(f) = std::fs::File::create(log.join("fermion.log")) {
+                if let Ok(f2) = f.try_clone() {
+                    cmd.stdout(f).stderr(f2);
+                }
+            }
+            match cmd.spawn() {
+                Ok(c) => {
+                    crate::sys::adopt(&c);
+                    self.fermion_child = Some(c);
+                    self.show_toast("Starting Fermion...");
+                }
+                Err(e) => self.show_toast(format!("Couldn't start Fermion: {e}")),
+            }
+        }
+    }
+
+    /// Ctrl+K: jump to a chat, switch model, or open a page.
+    fn palette(&mut self, ctx: &egui::Context) {
+        if !self.palette_open {
+            return;
+        }
+        let q = self.palette_query.trim().to_lowercase();
+        let hit = |s: &str| q.is_empty() || s.to_lowercase().contains(&q);
+        let mut items: Vec<(PaletteItem, String, &'static str)> = Vec::new();
+        for (it, label) in [
+            (PaletteItem::NewChat, "New chat"),
+            (PaletteItem::Hub, "Open Model Hub"),
+            (PaletteItem::Settings, "Open Settings"),
+        ] {
+            if hit(label) {
+                items.push((it, label.to_string(), "Action"));
+            }
+        }
+        for lm in &self.local_models {
+            if hit(&lm.name) {
+                items.push((PaletteItem::Model("local".into(), lm.path.clone()), lm.name.clone(), "Local model"));
+            }
+        }
+        for p in self.providers.iter().filter(|p| p.active) {
+            for m in &p.models {
+                if hit(m) || hit(&p.name) {
+                    items.push((PaletteItem::Model(p.id.clone(), m.clone()), format!("{m}  \u{00B7} {}", p.name), "Model"));
+                }
+            }
+        }
+        for t in &self.threads {
+            if hit(&t.title) {
+                items.push((PaletteItem::Thread(t.id.clone()), t.title.clone(), "Chat"));
+            }
+        }
+        items.truncate(60);
+        let n = items.len();
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) && n > 0 {
+            self.palette_sel = (self.palette_sel + 1).min(n - 1);
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+            self.palette_sel = self.palette_sel.saturating_sub(1);
+        }
+        self.palette_sel = self.palette_sel.min(n.saturating_sub(1));
+        let mut chosen: Option<PaletteItem> = None;
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+            chosen = items.get(self.palette_sel).map(|x| x.0.clone());
+        }
+        let esc = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let pal = th::palette(self.settings.theme);
+        let frame = egui::Frame::new()
+            .fill(pal.surface)
+            .stroke(egui::Stroke::new(1.0, pal.border))
+            .corner_radius(egui::CornerRadius::same(12))
+            .inner_margin(egui::Margin::same(10));
+        let sel = self.palette_sel;
+        let resp = egui::Modal::new(egui::Id::new("palette")).frame(frame).show(ctx, |ui| {
+            ui.set_width(520.0);
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.palette_query)
+                    .hint_text("Jump to a chat, model or page...")
+                    .desired_width(f32::INFINITY)
+                    .margin(egui::Margin::symmetric(10, 8)),
+            );
+            r.request_focus();
+            if r.changed() {
+                self.palette_sel = 0;
+            }
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                if items.is_empty() {
+                    ui.label(th::muted(ui, "Nothing matches"));
+                }
+                for (i, (it, label, kind)) in items.iter().enumerate() {
+                    let row = ui.horizontal(|ui| {
+                        let r = ui.selectable_label(i == sel, truncate(label, 60));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(egui::RichText::new(*kind).size(11.0).color(pal.muted));
+                        });
+                        r
+                    });
+                    if i == sel {
+                        row.inner.scroll_to_me(None);
+                    }
+                    if row.inner.clicked() {
+                        chosen = Some(it.clone());
+                    }
+                }
+            });
+        });
+        if esc || resp.should_close() {
+            self.palette_open = false;
+        }
+        if let Some(it) = chosen {
+            self.palette_open = false;
+            match it {
+                PaletteItem::NewChat => {
+                    self.view = View::Chat;
+                    self.new_thread();
+                }
+                PaletteItem::Hub => {
+                    self.view = View::Hub;
+                    self.refresh_partials();
+                }
+                PaletteItem::Settings => self.view = View::Settings,
+                PaletteItem::Thread(id) => {
+                    self.view = View::Chat;
+                    self.select_thread(&id);
+                }
+                PaletteItem::Model(pid, m) => {
+                    self.settings.selected_provider = pid;
+                    self.settings.selected_model = m;
+                    store::save_settings(&self.settings);
+                    self.show_toast("Model switched");
+                }
+            }
+        }
     }
 }
 
@@ -3737,11 +4885,19 @@ impl eframe::App for LuxonApp {
             self.sidebar_open = !self.sidebar_open;
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+            self.palette_open = !self.palette_open;
+            self.palette_query.clear();
+            self.palette_sel = 0;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
             self.sidebar_open = true;
             self.search_open = true;
             self.focus_search = true;
         }
+        self.desktop_poll(&ctx);
+        self.runtime_poll();
         if !self.add_open
+            && !self.palette_open
             && self.view != View::Chat
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
@@ -3749,6 +4905,7 @@ impl eframe::App for LuxonApp {
         }
 
         self.poll_generation(&ctx);
+        self.poll_compaction(&ctx);
         self.hub_poll(&ctx);
         self.prov_poll(&ctx);
         if let Ok(mut c) = self.server_cfg.lock() {
@@ -3756,6 +4913,7 @@ impl eframe::App for LuxonApp {
         }
 
         let pal = th::ui_palette(ui);
+        self.update_banner(ui);
         if self.sidebar_open {
             egui::Panel::left("sidebar")
                 .resizable(true)
@@ -3784,6 +4942,7 @@ impl eframe::App for LuxonApp {
             });
 
         self.add_provider_modal(&ctx);
+        self.palette(&ctx);
         self.toast_overlay(&ctx);
     }
 }
@@ -3977,4 +5136,93 @@ fn pill(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
         .show(ui, |ui| {
             ui.label(egui::RichText::new(text).size(11.0).color(color));
         });
+}
+
+/// Auto-compact when the next request would pass this share of the window.
+const COMPACT_AT: f32 = 0.8;
+/// Messages kept verbatim when compacting.
+const KEEP_RECENT: usize = 4;
+
+/// Rough token count for text (about 3.6 chars per token for English/code).
+fn est_text_tokens(s: &str) -> u32 {
+    (s.chars().count() as f32 / 3.6).ceil() as u32
+}
+
+fn est_tokens(m: &Message) -> u32 {
+    est_text_tokens(&m.content_text()) + m.images().len() as u32 * 300 + 6
+}
+
+/// Known context windows for cloud models (tokens). Conservative defaults.
+fn remote_context(model: &str, base_url: &str) -> u32 {
+    let m = model.to_lowercase();
+    if base_url.contains(":8000") && (m.contains("neutrino") || m.contains("fermion")) {
+        return 32_768;
+    }
+    if m.contains("gemini") || m.contains("gpt-4.1") {
+        1_000_000
+    } else if m.contains("claude") {
+        200_000
+    } else if m.contains("gpt-5") || m.starts_with("o3") || m.starts_with("o4") || m.contains("/o3") {
+        200_000
+    } else if m.contains("gpt-4o") || m.contains("grok") || m.contains("deepseek") || m.contains("mistral") || m.contains("llama") || m.contains("qwen") {
+        128_000
+    } else if m.contains("gpt-3.5") {
+        16_000
+    } else {
+        128_000
+    }
+}
+
+/// Split a reply that inlines its reasoning as `<think>...</think>`.
+/// Returns (thinking if the reply started with a think block, answer).
+fn split_think(raw: &str) -> (Option<String>, String) {
+    let t = raw.trim_start();
+    let Some(rest) = t.strip_prefix("<think>") else {
+        // A partial "<thi" at the very start: wait for more text.
+        if !t.is_empty() && "<think>".starts_with(t) {
+            return (None, String::new());
+        }
+        return (None, raw.to_owned());
+    };
+    match rest.find("</think>") {
+        Some(i) => (Some(rest[..i].trim().to_owned()), rest[i + 8..].trim_start().to_owned()),
+        None => (Some(rest.trim_start().to_owned()), String::new()),
+    }
+}
+
+fn fmt_k(n: u32) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f32 / 1_000_000.0)
+    } else if n >= 10_000 {
+        format!("{}k", n / 1000)
+    } else if n >= 1000 {
+        format!("{:.1}k", n as f32 / 1000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+#[cfg(test)]
+mod m9_tests {
+    use super::*;
+
+    #[test]
+    fn think_split() {
+        assert_eq!(split_think("hello"), (None, "hello".to_owned()));
+        assert_eq!(split_think("<think>hmm"), (Some("hmm".into()), String::new()));
+        assert_eq!(split_think("<think>a b</think>\n\nAnswer"), (Some("a b".into()), "Answer".into()));
+        assert_eq!(split_think("<thi"), (None, String::new()));
+        assert_eq!(fmt_k(8192), "8.2k");
+        assert_eq!(fmt_k(131072), "131k");
+        assert_eq!(remote_context("claude-sonnet-4-5", "https://api.anthropic.com/v1"), 200_000);
+        assert_eq!(remote_context("neutrino-2", "http://127.0.0.1:8000/v1"), 32_768);
+    }
+}
+
+fn fmt_secs(s: f32) -> String {
+    if s < 60.0 {
+        format!("{:.0}s", s.max(1.0))
+    } else {
+        format!("{}m {:02.0}s", (s / 60.0) as u32, s % 60.0)
+    }
 }

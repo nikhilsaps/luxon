@@ -168,7 +168,10 @@ impl StdioClient {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        crate::sys::no_window(&mut cmd);
         let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+        // Dies with luxon, even on a force-kill.
+        crate::sys::adopt(&child);
         let stdin = child.stdin.take().ok_or("no stdin")?;
         let stdout = child.stdout.take().ok_or("no stdout")?;
         Ok(Self {

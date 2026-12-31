@@ -16,6 +16,10 @@ pub enum GenEvent {
     Status(String),
     /// A chunk of generated text to append to the assistant message.
     Token(String),
+    /// A chunk of the model's reasoning ("thinking"), shown collapsed.
+    Thinking(String),
+    /// Prompt size the server reported (exact context used before the reply).
+    Usage { prompt_tokens: u32 },
     /// Generation finished cleanly, with final counters.
     Done { tokens: u32, tok_per_sec: f32 },
     /// Generation failed; carries a human-readable message.
@@ -146,6 +150,8 @@ pub struct EngineConfig {
     pub llama_bin: PathBuf,
     pub gpu_layers: i32,
     pub ctx_size: u32,
+    /// KV cache type for llama.cpp ("f16", "q8_0", "q4_0").
+    pub kv_cache: String,
     pub threads: i32,
     pub log_dir: PathBuf,
     pub providers: Vec<Provider>,
@@ -184,7 +190,8 @@ impl EngineConfig {
                         self.ctx_size,
                         self.threads,
                         self.log_dir.clone(),
-                    );
+                    )
+                    .with_kv(self.kv_cache.clone());
                     return match (&self.tool_exec, self.tools.is_empty()) {
                         (Some(exec), false) => Box::new(eng.with_tools(self.tools.clone(), exec.clone())),
                         _ => Box::new(eng),

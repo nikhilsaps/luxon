@@ -160,6 +160,7 @@ pub struct Preset {
 
 pub fn presets() -> Vec<Preset> {
     vec![
+        Preset { name: "Fermion", base_url: "http://127.0.0.1:8000/v1", api_type: "openai", needs_key: false, key_url: "https://pypi.org/project/fermion-research/" },
         Preset { name: "Ollama", base_url: "http://localhost:11434/v1", api_type: "openai", needs_key: false, key_url: "https://ollama.com/download" },
         Preset { name: "LM Studio", base_url: "http://localhost:1234/v1", api_type: "openai", needs_key: false, key_url: "https://lmstudio.ai" },
         Preset { name: "vLLM", base_url: "http://localhost:8000/v1", api_type: "openai", needs_key: false, key_url: "https://docs.vllm.ai" },

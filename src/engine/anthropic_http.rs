@@ -135,6 +135,11 @@ pub fn stream_messages(url: &str, keys: &[String], body: &Value, tx: &Sender<Gen
         };
         match v["type"].as_str().unwrap_or("") {
             "content_block_delta" => {
+                if let Some(t) = v["delta"]["thinking"].as_str() {
+                    if !t.is_empty() && tx.send(GenEvent::Thinking(t.to_owned())).is_err() {
+                        return;
+                    }
+                }
                 if let Some(t) = v["delta"]["text"].as_str() {
                     if !t.is_empty() {
                         count += 1;
@@ -234,7 +239,7 @@ mod tests {
                 GenEvent::Token(t) => text.push_str(&t),
                 GenEvent::Done { tokens: n, .. } => tokens = n,
                 GenEvent::Error(e) => panic!("{e}"),
-                GenEvent::Status(_) => {}
+                _ => {}
             }
         }
         assert!(h.join().unwrap(), "x-api-key header sent");

@@ -82,6 +82,19 @@ pub fn build_messages(system: &str, history: &[Message]) -> Vec<Value> {
     msgs
 }
 
+/// Reasoning text in a stream delta: `reasoning_content` (llama.cpp,
+/// DeepSeek, Fermion) or `reasoning` (OpenRouter, Ollama).
+fn reasoning(delta: &Value) -> Option<String> {
+    for k in ["reasoning_content", "reasoning"] {
+        if let Some(s) = delta[k].as_str() {
+            if !s.is_empty() {
+                return Some(s.to_owned());
+            }
+        }
+    }
+    None
+}
+
 /// Build the chat/completions request body for a streaming call.
 pub fn build_body(model: &str, messages: Vec<Value>, params: &Parameters) -> Value {
     json!({
@@ -141,6 +154,13 @@ pub fn stream_chat_keys(url: &str, keys: &[String], body: &Value, tx: &Sender<Ge
             Ok(v) => v,
             Err(_) => continue,
         };
+        if let Some(r) = reasoning(&v["choices"][0]["delta"]) {
+            count += 1;
+            first_tok.get_or_insert_with(std::time::Instant::now);
+            if tx.send(GenEvent::Thinking(r)).is_err() {
+                return;
+            }
+        }
         if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
             if !c.is_empty() {
                 count += 1;
@@ -152,6 +172,9 @@ pub fn stream_chat_keys(url: &str, keys: &[String], body: &Value, tx: &Sender<Ge
         }
         if let Some(ct) = v["usage"]["completion_tokens"].as_u64() {
             usage_tokens = Some(ct as u32);
+        }
+        if let Some(pt) = v["usage"]["prompt_tokens"].as_u64() {
+            let _ = tx.send(GenEvent::Usage { prompt_tokens: pt as u32 });
         }
         // llama-server reports its own decode speed.
         if let Some(t) = v["timings"]["predicted_per_second"].as_f64() {
@@ -260,6 +283,15 @@ pub fn stream_chat_tools(
                 Err(_) => continue,
             };
             let choice = &v["choices"][0];
+            if let Some(r) = reasoning(&choice["delta"]) {
+                total_tokens += 1;
+                if tx.send(GenEvent::Thinking(r)).is_err() {
+                    return;
+                }
+            }
+            if let Some(pt) = v["usage"]["prompt_tokens"].as_u64() {
+                let _ = tx.send(GenEvent::Usage { prompt_tokens: pt as u32 });
+            }
             if let Some(c) = choice["delta"]["content"].as_str() {
                 if !c.is_empty() {
                     content.push_str(c);
@@ -430,6 +462,7 @@ mod tests {
                 GenEvent::Status(s) => statuses.push(s),
                 GenEvent::Done { .. } => got_done = true,
                 GenEvent::Error(e) => panic!("loop error: {e}"),
+                _ => {}
             }
         }
         let _ = handle.join();
@@ -442,5 +475,39 @@ mod tests {
         assert_eq!(final_text, "The tool said it.");
         assert!(got_done);
         mcp.disconnect_all();
+    }
+
+    /// Real reasoning stream (e.g. Fermion): LX_URL=http://127.0.0.1:8000/v1 LX_MID=<model id>.
+    #[test]
+    #[ignore]
+    fn reasoning_real() {
+        use crate::engine::{Engine, GenEvent};
+        use crate::model::{Message, Parameters, Role};
+        let url = std::env::var("LX_URL").unwrap_or_else(|_| "http://127.0.0.1:8000/v1".into());
+        let mid = std::env::var("LX_MID").expect("LX_MID");
+        let eng = OpenAiHttp::new(url, vec![], mid, "fermion");
+        let m = Message::new(Role::User, "What is 17 * 23? Answer with just the number.");
+        let mut p = Parameters::default();
+        p.max_tokens = 1500;
+        let gen = eng.start("You are a helpful assistant.", &[m], &p);
+        let (mut out, mut think, mut usage) = (String::new(), String::new(), None);
+        loop {
+            match gen.rx.recv_timeout(std::time::Duration::from_secs(300)) {
+                Ok(GenEvent::Token(t)) => out.push_str(&t),
+                Ok(GenEvent::Thinking(t)) => think.push_str(&t),
+                Ok(GenEvent::Usage { prompt_tokens }) => usage = Some(prompt_tokens),
+                Ok(GenEvent::Done { tokens, tok_per_sec }) => {
+                    eprintln!("DONE {tokens} tokens @ {tok_per_sec:.1} tok/s");
+                    break;
+                }
+                Ok(GenEvent::Error(e)) => panic!("engine error: {e}"),
+                Ok(_) => {}
+                Err(e) => panic!("timeout/disconnect: {e}"),
+            }
+        }
+        eprintln!("THINK {} chars: {}", think.len(), think.chars().take(160).collect::<String>().replace('\n', " "));
+        eprintln!("REPLY: {}", out.chars().take(200).collect::<String>().replace('\n', " | "));
+        eprintln!("USAGE {usage:?}");
+        assert!(!think.is_empty(), "no reasoning_content seen");
     }
 }

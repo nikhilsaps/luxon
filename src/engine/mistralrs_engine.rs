@@ -188,6 +188,7 @@ mod smoke {
                     break;
                 }
                 Ok(GenEvent::Error(e)) => panic!("engine error: {e}"),
+                Ok(_) => {}
                 Err(_) => break,
             }
         }

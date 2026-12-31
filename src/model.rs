@@ -55,6 +55,21 @@ pub struct Message {
     /// Images / files attached to this (user) message.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    /// The model's reasoning for this reply (never sent back to the model).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thinking: String,
+    /// How long the model thought, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub think_secs: Option<f32>,
+    /// Prompt tokens the server counted for this reply (context used).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u32>,
+    /// Folded into a summary: kept on disk and shown dimmed, not sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compacted: bool,
+    /// This (system) message is a summary of compacted messages.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub summary: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -111,6 +126,11 @@ impl Message {
             tokens: None,
             tokens_per_sec: None,
             attachments: Vec::new(),
+            thinking: String::new(),
+            think_secs: None,
+            prompt_tokens: None,
+            compacted: false,
+            summary: false,
         }
     }
 }
@@ -132,7 +152,8 @@ impl Default for Parameters {
             top_p: 0.8,
             top_k: 20,
             repeat_penalty: 1.12,
-            max_tokens: 2048,
+            // Reasoning models spend tokens thinking before they answer.
+            max_tokens: 4096,
         }
     }
 }
@@ -241,6 +262,40 @@ pub struct Settings {
     /// Extension id -> enabled. Missing = the extension's default.
     #[serde(default)]
     pub extensions: BTreeMap<String, bool>,
+    /// llama.cpp KV cache type: "f16" (default), "q8_0", "q4_0".
+    #[serde(default = "default_kv")]
+    pub kv_cache: String,
+    /// Summarize older messages automatically when the chat nears the limit.
+    #[serde(default = "yes")]
+    pub auto_compact: bool,
+    /// Stop llama-server after this many idle minutes (0 = never).
+    #[serde(default = "default_unload")]
+    pub unload_after_min: u32,
+    /// Global quick-ask hotkey (Alt+Space).
+    #[serde(default = "yes")]
+    pub quick_hotkey: bool,
+    /// Tray icon.
+    #[serde(default = "yes")]
+    pub tray_icon: bool,
+    /// Closing the window hides it to the tray instead of quitting.
+    #[serde(default)]
+    pub close_to_tray: bool,
+    /// Check GitHub for a newer luxon on startup.
+    #[serde(default = "yes")]
+    pub check_updates: bool,
+    /// Command that starts a Fermion server (Start button on its provider page).
+    #[serde(default)]
+    pub fermion_cmd: String,
+}
+
+fn default_kv() -> String {
+    "f16".to_owned()
+}
+fn yes() -> bool {
+    true
+}
+fn default_unload() -> u32 {
+    15
 }
 
 pub fn default_font_scale() -> f32 {
@@ -266,6 +321,14 @@ impl Default for Settings {
             model_engines: BTreeMap::new(),
             hf_token: String::new(),
             extensions: BTreeMap::new(),
+            kv_cache: default_kv(),
+            auto_compact: true,
+            unload_after_min: default_unload(),
+            quick_hotkey: true,
+            tray_icon: true,
+            close_to_tray: false,
+            check_updates: true,
+            fermion_cmd: String::new(),
         }
     }
 }

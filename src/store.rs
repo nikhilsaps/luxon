@@ -23,14 +23,21 @@ pub fn load_settings() -> Settings {
     fs::read_to_string(&p)
         .ok()
         // Notepad / PowerShell 5 like to add a UTF-8 BOM; serde rejects it.
-        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
+        .and_then(|s| serde_json::from_str::<Settings>(s.trim_start_matches('\u{feff}')).ok())
+        .map(|mut s| {
+            s.hf_token = crate::sys::unprotect(&s.hf_token);
+            s
+        })
         .unwrap_or_default()
 }
 
 pub fn save_settings(s: &Settings) {
     let root = data_root();
     ensure(&root);
-    if let Ok(j) = serde_json::to_string_pretty(s) {
+    // Secrets at rest are DPAPI-encrypted for this Windows user.
+    let mut s = s.clone();
+    s.hf_token = crate::sys::protect(&s.hf_token);
+    if let Ok(j) = serde_json::to_string_pretty(&s) {
         let _ = fs::write(root.join("settings.json"), j);
     }
 }
@@ -176,15 +183,43 @@ pub fn load_providers() -> Vec<Provider> {
     let p = data_root().join("providers.json");
     let saved: Vec<Provider> = fs::read_to_string(&p)
         .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .and_then(|s| serde_json::from_str::<Vec<Provider>>(s.trim_start_matches('\u{feff}')).ok())
         .unwrap_or_default();
-    crate::providers::merge(saved)
+    let had_plain = saved.iter().any(|p| {
+        (!p.api_key.is_empty() && !crate::sys::is_protected(&p.api_key))
+            || p.extra_keys.iter().any(|k| !k.is_empty() && !crate::sys::is_protected(k))
+    });
+    let saved: Vec<Provider> = saved
+        .into_iter()
+        .map(|mut p| {
+            p.api_key = crate::sys::unprotect(&p.api_key);
+            p.extra_keys = p.extra_keys.iter().map(|k| crate::sys::unprotect(k)).collect();
+            p
+        })
+        .collect();
+    let merged = crate::providers::merge(saved);
+    // Migrate keys saved in plain text by older builds.
+    if had_plain {
+        save_providers(&merged);
+    }
+    merged
 }
 
+/// API keys are encrypted with Windows DPAPI (tied to this Windows user)
+/// before they touch disk; the in-memory copy stays plain.
 pub fn save_providers(list: &[Provider]) {
     let root = data_root();
     ensure(&root);
-    if let Ok(j) = serde_json::to_string_pretty(list) {
+    let list: Vec<Provider> = list
+        .iter()
+        .cloned()
+        .map(|mut p| {
+            p.api_key = crate::sys::protect(&p.api_key);
+            p.extra_keys = p.extra_keys.iter().map(|k| crate::sys::protect(k)).collect();
+            p
+        })
+        .collect();
+    if let Ok(j) = serde_json::to_string_pretty(&list) {
         let _ = fs::write(root.join("providers.json"), j);
     }
 }
