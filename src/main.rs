@@ -6,6 +6,7 @@ mod app;
 mod engine;
 mod hub;
 mod markdown;
+mod mcp;
 mod model;
 mod providers;
 mod server;

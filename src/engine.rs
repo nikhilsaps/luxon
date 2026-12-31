@@ -111,6 +111,10 @@ pub struct EngineConfig {
     pub threads: i32,
     pub log_dir: PathBuf,
     pub providers: Vec<Provider>,
+    /// OpenAI-format tool definitions (empty = tool calling off).
+    pub tools: Vec<serde_json::Value>,
+    /// MCP manager used to execute tool calls.
+    pub mcp: Option<crate::mcp::McpManager>,
 }
 
 impl EngineConfig {
@@ -142,12 +146,17 @@ impl EngineConfig {
         }
         if let Some(p) = self.providers.iter().find(|p| p.id == self.provider) {
             if p.active && !p.api_key.is_empty() {
-                return Box::new(openai_http::OpenAiHttp::new(
+                let eng = openai_http::OpenAiHttp::new(
                     p.base_url.clone(),
                     p.api_key.clone(),
                     self.model.clone(),
                     format!("{}:{}", p.id, self.model),
-                ));
+                );
+                let eng = match (&self.mcp, self.tools.is_empty()) {
+                    (Some(mcp), false) => eng.with_tools(self.tools.clone(), mcp.clone()),
+                    _ => eng,
+                };
+                return Box::new(eng);
             }
         }
         Box::new(MockEngine::new())

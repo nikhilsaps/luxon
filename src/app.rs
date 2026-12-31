@@ -51,6 +51,7 @@ enum SettingsTab {
     Assistant,
     Engine,
     Server,
+    Tools,
     About,
 }
 
@@ -87,6 +88,17 @@ pub struct LuxonApp {
     server: LocalServer,
     server_cfg: Arc<Mutex<EngineConfig>>,
     server_port: String,
+    // ---- MCP ----
+    mcp: crate::mcp::McpManager,
+    mcp_config: crate::mcp::McpConfig,
+    /// Enable tool calling in chat (send tools + run the loop).
+    mcp_enabled: bool,
+    /// Last connect/disconnect status per server, for the Tools tab.
+    mcp_status: std::collections::BTreeMap<String, String>,
+    /// Draft fields for adding a new server in the Tools tab.
+    mcp_new_name: String,
+    mcp_new_command: String,
+    mcp_new_args: String,
 }
 
 impl LuxonApp {
@@ -136,9 +148,21 @@ impl LuxonApp {
                 threads: -1,
                 log_dir: store::log_dir(),
                 providers: Vec::new(),
+                tools: Vec::new(),
+                mcp: None,
             })),
             server_port: "1337".to_owned(),
+            mcp: crate::mcp::McpManager::new(),
+            mcp_config: store::load_mcp_config(),
+            mcp_enabled: true,
+            mcp_status: std::collections::BTreeMap::new(),
+            mcp_new_name: String::new(),
+            mcp_new_command: String::new(),
+            mcp_new_args: String::new(),
         };
+        app.mcp.set_timeout(app.mcp_config.mcp_settings.tool_call_timeout_seconds);
+        // Connect servers marked active in mcp_config.json.
+        app.connect_active_mcp();
         // Optional autostart for headless testing: LUXON_SERVER_PORT=1337.
         if let Ok(pv) = std::env::var("LUXON_SERVER_PORT") {
             if let Ok(port) = pv.trim().parse::<u16>() {
@@ -163,6 +187,33 @@ impl LuxonApp {
             threads: self.settings.threads,
             log_dir: store::log_dir(),
             providers: self.providers.clone(),
+            tools: if self.mcp_enabled {
+                self.mcp.all_tools().iter().map(|t| t.to_openai()).collect()
+            } else {
+                Vec::new()
+            },
+            mcp: if self.mcp_enabled { Some(self.mcp.clone()) } else { None },
+        }
+    }
+
+    /// Connect every server whose config has `active: true`.
+    fn connect_active_mcp(&mut self) {
+        let servers: Vec<(String, crate::mcp::McpServerConfig)> = self
+            .mcp_config
+            .mcp_servers
+            .iter()
+            .filter(|(_, c)| c.active)
+            .map(|(n, c)| (n.clone(), c.clone()))
+            .collect();
+        for (name, cfg) in servers {
+            match self.mcp.connect(&name, &cfg) {
+                Ok(n) => {
+                    self.mcp_status.insert(name, format!("connected ({n} tools)"));
+                }
+                Err(e) => {
+                    self.mcp_status.insert(name, format!("error: {e}"));
+                }
+            }
         }
     }
 
@@ -895,6 +946,7 @@ impl LuxonApp {
                 ui.selectable_value(&mut self.tab, SettingsTab::Assistant, "Assistant");
                 ui.selectable_value(&mut self.tab, SettingsTab::Engine, "Engine");
                 ui.selectable_value(&mut self.tab, SettingsTab::Server, "Server");
+                ui.selectable_value(&mut self.tab, SettingsTab::Tools, "Tools (MCP)");
                 ui.selectable_value(&mut self.tab, SettingsTab::Logs, "Logs");
                 ui.selectable_value(&mut self.tab, SettingsTab::About, "About");
             });
@@ -908,6 +960,7 @@ impl LuxonApp {
                 SettingsTab::Assistant => self.tab_assistant(ui),
                 SettingsTab::Engine => self.tab_engine(ui),
                 SettingsTab::Server => self.tab_server(ui),
+                SettingsTab::Tools => self.tab_tools(ui),
                 SettingsTab::Logs => self.tab_logs(ui),
                 SettingsTab::About => self.tab_about(ui),
             });
@@ -1373,6 +1426,192 @@ impl LuxonApp {
             if let Some(e) = self.server.last_error() {
                 ui.add_space(6.0);
                 ui.colored_label(egui::Color32::from_rgb(220, 140, 120), e);
+            }
+        }
+    }
+
+    fn tab_tools(&mut self, ui: &mut egui::Ui) {
+        use crate::theme::space;
+        ui.heading("Tools (MCP)");
+        ui.label(
+            egui::RichText::new(
+                "Connect Model Context Protocol servers to give the model tools.                  Servers and settings are stored in mcp_config.json, the same                  format Jan uses.",
+            )
+            .weak(),
+        );
+        ui.add_space(space::S3);
+
+        let mut enabled = self.mcp_enabled;
+        if ui
+            .checkbox(&mut enabled, "Enable tool calling in chat")
+            .changed()
+        {
+            self.mcp_enabled = enabled;
+        }
+        ui.add_space(space::S2);
+        ui.separator();
+        ui.add_space(space::S2);
+
+        // ---- Configured servers ----
+        ui.label(egui::RichText::new("Servers").strong());
+        ui.add_space(space::S1);
+
+        let names: Vec<String> = self.mcp_config.mcp_servers.keys().cloned().collect();
+        if names.is_empty() {
+            crate::theme::empty_state(
+                ui,
+                "\u{1F50C}",
+                "No MCP servers yet",
+                "Add one below, e.g. command `npx` args `-y @modelcontextprotocol/server-everything`.",
+            );
+        }
+
+        let mut to_remove: Option<String> = None;
+        let mut to_connect: Option<String> = None;
+        let mut to_disconnect: Option<String> = None;
+        for name in &names {
+            let cfg = self.mcp_config.mcp_servers.get(name).unwrap().clone();
+            let connected = self.mcp.is_connected(name);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let dot = if connected { "\u{25CF}" } else { "\u{25CB}" };
+                    let color = if connected {
+                        egui::Color32::from_rgb(0x54, 0xa9, 0x79)
+                    } else {
+                        egui::Color32::GRAY
+                    };
+                    ui.colored_label(color, dot);
+                    ui.label(egui::RichText::new(name).strong());
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if ui.small_button("Remove").clicked() {
+                                to_remove = Some(name.clone());
+                            }
+                            if connected {
+                                if ui.small_button("Disconnect").clicked() {
+                                    to_disconnect = Some(name.clone());
+                                }
+                            } else if ui.small_button("Connect").clicked() {
+                                to_connect = Some(name.clone());
+                            }
+                        },
+                    );
+                });
+                let cmd_line = if cfg.transport == "stdio" {
+                    format!("{} {}", cfg.command, cfg.args.join(" "))
+                } else {
+                    format!("{} {}", cfg.transport, cfg.url)
+                };
+                ui.label(egui::RichText::new(cmd_line.trim()).monospace().small().weak());
+                if let Some(st) = self.mcp_status.get(name) {
+                    ui.label(egui::RichText::new(st).small().weak());
+                }
+            });
+            ui.add_space(space::S1);
+        }
+
+        if let Some(n) = to_remove {
+            self.mcp.disconnect(&n);
+            self.mcp_config.mcp_servers.remove(&n);
+            self.mcp_status.remove(&n);
+            store::save_mcp_config(&self.mcp_config);
+        }
+        if let Some(n) = to_disconnect {
+            self.mcp.disconnect(&n);
+            if let Some(c) = self.mcp_config.mcp_servers.get_mut(&n) {
+                c.active = false;
+            }
+            self.mcp_status.insert(n, "disconnected".to_owned());
+            store::save_mcp_config(&self.mcp_config);
+        }
+        if let Some(n) = to_connect {
+            let cfg = self.mcp_config.mcp_servers.get(&n).unwrap().clone();
+            self.mcp_status.insert(n.clone(), "connecting...".to_owned());
+            match self.mcp.connect(&n, &cfg) {
+                Ok(count) => {
+                    self.mcp_status.insert(n.clone(), format!("connected ({count} tools)"));
+                    if let Some(c) = self.mcp_config.mcp_servers.get_mut(&n) {
+                        c.active = true;
+                    }
+                    store::save_mcp_config(&self.mcp_config);
+                }
+                Err(e) => {
+                    self.mcp_status.insert(n, format!("error: {e}"));
+                }
+            }
+        }
+
+        ui.add_space(space::S2);
+        ui.separator();
+        ui.add_space(space::S2);
+
+        // ---- Add server (stdio) ----
+        ui.label(egui::RichText::new("Add a server (stdio)").strong());
+        ui.add_space(space::S1);
+        egui::Grid::new("mcp_add")
+            .num_columns(2)
+            .spacing([space::S3, space::S1])
+            .show(ui, |ui| {
+                ui.label("Name");
+                ui.text_edit_singleline(&mut self.mcp_new_name);
+                ui.end_row();
+                ui.label("Command");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.mcp_new_command)
+                        .hint_text("npx / uvx / path to exe"),
+                );
+                ui.end_row();
+                ui.label("Args");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.mcp_new_args)
+                        .hint_text("-y @modelcontextprotocol/server-everything"),
+                );
+                ui.end_row();
+            });
+        ui.add_space(space::S2);
+        let can_add = !self.mcp_new_name.trim().is_empty()
+            && !self.mcp_new_command.trim().is_empty();
+        if ui.add_enabled(can_add, egui::Button::new("Add server")).clicked() {
+            let args: Vec<String> = self
+                .mcp_new_args
+                .split_whitespace()
+                .map(|s| s.to_string())
+                .collect();
+            let cfg = crate::mcp::McpServerConfig {
+                transport: "stdio".into(),
+                command: self.mcp_new_command.trim().to_string(),
+                args,
+                ..Default::default()
+            };
+            self.mcp_config
+                .mcp_servers
+                .insert(self.mcp_new_name.trim().to_string(), cfg);
+            store::save_mcp_config(&self.mcp_config);
+            self.mcp_new_name.clear();
+            self.mcp_new_command.clear();
+            self.mcp_new_args.clear();
+        }
+
+        // ---- Discovered tools ----
+        let tools = self.mcp.all_tools();
+        if !tools.is_empty() {
+            ui.add_space(space::S3);
+            ui.separator();
+            ui.add_space(space::S2);
+            ui.label(
+                egui::RichText::new(format!("Available tools ({})", tools.len())).strong(),
+            );
+            ui.add_space(space::S1);
+            for t in &tools {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(&t.wire_name).monospace().small());
+                    ui.label(
+                        egui::RichText::new(truncate(&t.description, 70))
+                            .small()
+                            .weak(),
+                    );
+                });
             }
         }
     }

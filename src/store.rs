@@ -255,3 +255,26 @@ fn collect_gguf(dir: &Path, out: &mut Vec<LocalModel>, depth: u32) {
         }
     }
 }
+
+// ---- MCP config (Jan-compatible mcp_config.json) ----
+
+use crate::mcp::McpConfig;
+
+pub fn mcp_config_path() -> PathBuf {
+    data_root().join("mcp_config.json")
+}
+
+pub fn load_mcp_config() -> McpConfig {
+    fs::read_to_string(mcp_config_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_mcp_config(cfg: &McpConfig) {
+    let root = data_root();
+    ensure(&root);
+    if let Ok(j) = serde_json::to_string_pretty(cfg) {
+        let _ = fs::write(mcp_config_path(), j);
+    }
+}

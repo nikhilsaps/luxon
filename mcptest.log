@@ -1,0 +1,191 @@
+   Compiling luxon v0.1.0 (C:\Users\electrolux\Desktop\codehub\github\luxon)
+warning: unused import: `LlamaEngine`
+  --> src\app.rs:10:31
+   |
+10 | use crate::engine::llamacpp::{LlamaEngine, LlamaManager};
+   |                               ^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::engine::openai_http::OpenAiHttp`
+  --> src\app.rs:11:5
+   |
+11 | use crate::engine::openai_http::OpenAiHttp;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `MockEngine`
+  --> src\app.rs:12:51
+   |
+12 | use crate::engine::{Engine, GenEvent, Generation, MockEngine};
+   |                                                   ^^^^^^^^^^
+
+warning: method `name` is never used
+  --> src\engine.rs:30:8
+   |
+29 | pub trait Engine: Send {
+   |           ------ method in this trait
+30 |     fn name(&self) -> &str;
+   |        ^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `label` is never read
+  --> src\engine\openai_http.rs:16:5
+   |
+12 | pub struct OpenAiHttp {
+   |            ---------- field in this struct
+...
+16 |     label: String,
+   |     ^^^^^
+
+warning: fields `model_id` and `error` are never read
+   --> src\hub.rs:99:9
+    |
+ 98 | pub struct DownloadJob {
+    |            ----------- fields in this struct
+ 99 |     pub model_id: String,
+    |         ^^^^^^^^
+...
+104 |     pub error: Arc<Mutex<Option<String>>>,
+    |         ^^^^^
+
+warning: struct `McpSettings` is never constructed
+  --> src\mcp.rs:54:12
+   |
+54 | pub struct McpSettings {
+   |            ^^^^^^^^^^^
+
+warning: function `default_timeout` is never used
+  --> src\mcp.rs:59:4
+   |
+59 | fn default_timeout() -> u64 {
+   |    ^^^^^^^^^^^^^^^
+
+warning: struct `McpConfig` is never constructed
+  --> src\mcp.rs:70:12
+   |
+70 | pub struct McpConfig {
+   |            ^^^^^^^^^
+
+warning: fields `server` and `input_schema` are never read
+  --> src\mcp.rs:85:9
+   |
+84 | pub struct McpTool {
+   |            ------- fields in this struct
+85 |     pub server: String,
+   |         ^^^^^^
+...
+89 |     pub input_schema: Value,
+   |         ^^^^^^^^^^^^
+   |
+   = note: `McpTool` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: method `to_openai` is never used
+  --> src\mcp.rs:94:12
+   |
+92 | impl McpTool {
+   | ------------ method in this implementation
+93 |     /// OpenAI function-tool JSON for the `tools` request field.
+94 |     pub fn to_openai(&self) -> Value {
+   |            ^^^^^^^^^
+
+warning: field `is_error` is never read
+   --> src\mcp.rs:115:9
+    |
+113 | pub struct ToolResult {
+    |            ---------- field in this struct
+114 |     pub text: String,
+115 |     pub is_error: bool,
+    |         ^^^^^^^^
+    |
+    = note: `ToolResult` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: methods `disconnect`, `is_connected`, and `connected_servers` are never used
+   --> src\mcp.rs:330:12
+    |
+291 | impl McpManager {
+    | --------------- methods in this implementation
+...
+330 |     pub fn disconnect(&self, name: &str) {
+    |            ^^^^^^^^^^
+...
+338 |     pub fn is_connected(&self, name: &str) -> bool {
+    |            ^^^^^^^^^^^^
+...
+352 |     pub fn connected_servers(&self) -> Vec<(String, usize)> {
+    |            ^^^^^^^^^^^^^^^^^
+
+warning: function `load_assistant` is never used
+  --> src\store.rs:39:8
+   |
+39 | pub fn load_assistant() -> Assistant {
+   |        ^^^^^^^^^^^^^^
+
+warning: function `mcp_config_path` is never used
+   --> src\store.rs:263:8
+    |
+263 | pub fn mcp_config_path() -> PathBuf {
+    |        ^^^^^^^^^^^^^^^
+
+warning: function `load_mcp_config` is never used
+   --> src\store.rs:267:8
+    |
+267 | pub fn load_mcp_config() -> McpConfig {
+    |        ^^^^^^^^^^^^^^^
+
+warning: function `save_mcp_config` is never used
+   --> src\store.rs:274:8
+    |
+274 | pub fn save_mcp_config(cfg: &McpConfig) {
+    |        ^^^^^^^^^^^^^^^
+
+warning: field `ok` is never read
+  --> src\theme.rs:42:9
+   |
+33 | pub struct Palette {
+   |            ------- field in this struct
+...
+42 |     pub ok: Color32,
+   |         ^^
+   |
+   = note: `Palette` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+
+warning: function `display` is never used
+   --> src\theme.rs:189:8
+    |
+189 | pub fn display(text: impl Into<String>) -> RichText {
+    |        ^^^^^^^
+
+warning: constant `TINY` is never used
+  --> src\theme.rs:25:15
+   |
+25 |     pub const TINY: f32 = 12.0;
+   |               ^^^^
+
+warning: `luxon` (bin "luxon" test) generated 20 warnings (run `cargo fix --bin "luxon" -p luxon --tests` to apply 3 suggestions)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.45s
+     Running unittests src\main.rs (target\debug\deps\luxon-7c3c7bbde7c6750e.exe)
+
+running 1 test
+discovered 16 tools
+  everything.echo :: Echoes back the input string
+  everything.get-annotated-message :: Demonstrates how annotations can be used to provide metadata about content.
+  everything.get-env :: Returns all environment variables, helpful for debugging MCP server configuration. Values of credential-like names (a KEY, TOKEN, SECRET, PASSWORD, PASSWD, CREDENTIAL, AUTH or COOKIE name segment) are masked as "<redacted>" unless GET_ENV_INCLUDE_SECRETS is set to 1 or true in the server's environment.
+  everything.get-header-params :: Returns its region argument and the Mcp-Param-Region HTTP header it arrived in. Demonstrates x-mcp-header (a 2026-07-28 Streamable HTTP client mirrors the argument into the header) and JSON Schema 2020-12 input and output schemas.
+  everything.get-resource-links :: Returns up to ten resource links that reference different types of resources
+  everything.get-resource-reference :: Returns a resource reference that can be used by MCP clients
+  everything.get-structured-content :: Returns structured content along with an output schema for client data validation
+  everything.get-sum :: Returns the sum of two numbers
+  everything.get-tiny-image :: Returns a tiny MCP logo image.
+  everything.gzip-file-as-resource :: Compresses a single file using gzip compression. Depending upon the selected output type, returns either the compressed data as a gzipped resource or a resource link, allowing it to be downloaded in a subsequent request: during the current session for a 2025-era client, or for ten minutes at a minted URI on protocol version 2026-07-28.
+  everything.trigger-list-changed :: Sends a notifications/<list>/list_changed for the tool, prompt or resource list. On protocol version 2026-07-28 it is delivered on each subscriptions/listen stream that asked for that list; a 2025-era client receives it unsolicited.
+  everything.trigger-log-messages :: Sends one log message at each logging level during the call. On protocol version 2026-07-28 only the messages at or above the level the request names in _meta (io.modelcontextprotocol/logLevel) are sent, and none if it names no level; a 2025-era client gets those at or above the level it set with logging/setLevel. Deprecated: logging is deprecated as of protocol version 2026-07-28.
+  everything.trigger-long-running-operation :: Demonstrates a long running operation with progress updates.
+  everything.trigger-resource-update :: Sends a notifications/resources/updated for a resource URI. On protocol version 2026-07-28 it is delivered on each subscriptions/listen stream whose resourceSubscriptions name the URI; a 2025-era client receives it once it has called resources/subscribe for the URI.
+  everything.toggle-simulated-logging :: Toggles simulated, random-leveled logging on or off. Deprecated: 2025-era clients only, since protocol version 2026-07-28 removes logging/setLevel; use trigger-log-messages with a per-request log level instead.
+  everything.toggle-subscriber-updates :: Toggles simulated resource subscription updates on or off. Deprecated: 2025-era clients only, since protocol version 2026-07-28 removes resources/subscribe; use trigger-resource-update with a subscriptions/listen stream instead.
+echo result: Echo: luxon-mcp-ok
+test mcp::tests::mcp_everything_roundtrip ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.92s
+
