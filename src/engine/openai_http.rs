@@ -11,7 +11,8 @@ use std::sync::mpsc::Sender;
 
 pub struct OpenAiHttp {
     base_url: String,
-    api_key: String,
+    /// Primary key first, then fallbacks (empty for keyless local servers).
+    keys: Vec<String>,
     model: String,
     label: String,
     tools: Vec<Value>,
@@ -21,13 +22,13 @@ pub struct OpenAiHttp {
 impl OpenAiHttp {
     pub fn new(
         base_url: impl Into<String>,
-        api_key: impl Into<String>,
+        keys: Vec<String>,
         model: impl Into<String>,
         label: impl Into<String>,
     ) -> Self {
         Self {
             base_url: base_url.into(),
-            api_key: api_key.into(),
+            keys,
             model: model.into(),
             label: label.into(),
             tools: Vec::new(),
@@ -84,18 +85,17 @@ pub fn build_body(model: &str, messages: Vec<Value>, params: &Parameters) -> Val
 /// Run a streaming chat/completions call and push GenEvents into `tx`.
 /// Shared by the cloud HTTP engine and the local llama.cpp engine.
 pub fn stream_chat(url: &str, api_key: &str, body: &Value, tx: &Sender<GenEvent>) {
-    let mut req = ureq::post(url).header("Content-Type", "application/json");
-    if !api_key.is_empty() {
-        req = req.header("Authorization", &format!("Bearer {api_key}"));
-    }
-    let resp = match req.send_json(body) {
+    let keys: Vec<String> = if api_key.is_empty() { Vec::new() } else { vec![api_key.to_owned()] };
+    stream_chat_keys(url, &keys, body, tx);
+}
+
+/// Like `stream_chat`, but tries each API key in order when one is rejected
+/// (401/403/429) and reports the provider's own error message.
+pub fn stream_chat_keys(url: &str, keys: &[String], body: &Value, tx: &Sender<GenEvent>) {
+    let resp = match crate::provider_api::post_json(url, keys, false, body) {
         Ok(r) => r,
-        Err(ureq::Error::StatusCode(code)) => {
-            let _ = tx.send(GenEvent::Error(format!("HTTP {code} from server")));
-            return;
-        }
         Err(e) => {
-            let _ = tx.send(GenEvent::Error(format!("request failed: {e}")));
+            let _ = tx.send(GenEvent::Error(e));
             return;
         }
     };
@@ -154,19 +154,19 @@ impl Engine for OpenAiHttp {
     fn start(&self, system: &str, history: &[Message], params: &Parameters) -> Generation {
         let (tx, rx) = std::sync::mpsc::channel();
         let url = join_url(&self.base_url, "chat/completions");
-        let api_key = self.api_key.clone();
+        let keys = self.keys.clone();
         let messages = build_messages(system, history);
         let params = params.clone();
         let model = self.model.clone();
         if let (false, Some(exec)) = (self.tools.is_empty(), self.tool_exec.clone()) {
             let tools = self.tools.clone();
             std::thread::spawn(move || {
-                stream_chat_tools(&url, &api_key, &model, messages, &params, &tools, &exec, &tx);
+                stream_chat_tools(&url, &keys, &model, messages, &params, &tools, &exec, &tx);
             });
         } else {
             let body = build_body(&model, messages, &params);
             std::thread::spawn(move || {
-                stream_chat(&url, &api_key, &body, &tx);
+                stream_chat_keys(&url, &keys, &body, &tx);
             });
         }
         Generation { rx }
@@ -179,7 +179,7 @@ impl Engine for OpenAiHttp {
 /// calling a tool (or we hit `MAX_ROUNDS`).
 pub fn stream_chat_tools(
     url: &str,
-    api_key: &str,
+    keys: &[String],
     model: &str,
     mut messages: Vec<Value>,
     params: &Parameters,
@@ -204,18 +204,10 @@ pub fn stream_chat_tools(
             "stream_options": { "include_usage": true },
         });
 
-        let mut req = ureq::post(url).header("Content-Type", "application/json");
-        if !api_key.is_empty() {
-            req = req.header("Authorization", &format!("Bearer {api_key}"));
-        }
-        let resp = match req.send_json(&body) {
+        let resp = match crate::provider_api::post_json(url, keys, false, &body) {
             Ok(r) => r,
-            Err(ureq::Error::StatusCode(code)) => {
-                let _ = tx.send(GenEvent::Error(format!("HTTP {code} from server")));
-                return;
-            }
             Err(e) => {
-                let _ = tx.send(GenEvent::Error(format!("request failed: {e}")));
+                let _ = tx.send(GenEvent::Error(e));
                 return;
             }
         };
@@ -401,7 +393,7 @@ mod tests {
         let msgs = vec![json!({"role":"user","content":"echo loop-ok"})];
         let (tx, rx) = channel();
         let exec = crate::rag::make_router(mcp.clone(), None, crate::rag::ThreadIndex::default());
-        stream_chat_tools(&url, "", "test-model", msgs, &params, &tools, &exec, &tx);
+        stream_chat_tools(&url, &[], "test-model", msgs, &params, &tools, &exec, &tx);
         drop(tx);
 
         let mut final_text = String::new();

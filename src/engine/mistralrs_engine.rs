@@ -152,3 +152,46 @@ impl Engine for MistralRsEngine {
         Generation { rx }
     }
 }
+
+#[cfg(test)]
+mod smoke {
+    use super::*;
+    use crate::engine::{Engine, GenEvent};
+    use crate::model::{Message, Parameters, Role};
+
+    /// Runtime smoke test for the in-process mistral.rs engine. Ignored by
+    /// default (needs a real GGUF). Run on the box with:
+    ///   set LUXON_GGUF=<path> & cargo test --features mistralrs smoke -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn mistralrs_generates() {
+        let path = std::env::var("LUXON_GGUF").expect("set LUXON_GGUF to a .gguf path");
+        let eng = MistralRsEngine::new(path, "smoke".to_owned(), 2048);
+        let params = Parameters {
+            max_tokens: 24,
+            ..Default::default()
+        };
+        let history = [Message::new(Role::User, "Say hello in exactly one word.")];
+        let gen = eng.start("You are terse.", &history, &params);
+        let mut out = String::new();
+        let mut done = false;
+        loop {
+            match gen.rx.recv() {
+                Ok(GenEvent::Status(s)) => eprintln!("[status] {s}"),
+                Ok(GenEvent::Token(t)) => {
+                    eprint!("{t}");
+                    out.push_str(&t);
+                }
+                Ok(GenEvent::Done { tokens, tok_per_sec }) => {
+                    eprintln!("\n[done] {tokens} tok, {tok_per_sec:.2} tok/s");
+                    done = true;
+                    break;
+                }
+                Ok(GenEvent::Error(e)) => panic!("engine error: {e}"),
+                Err(_) => break,
+            }
+        }
+        assert!(done, "no Done event received");
+        assert!(!out.trim().is_empty(), "engine produced no tokens");
+    }
+}

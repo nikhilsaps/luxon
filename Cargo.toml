@@ -8,6 +8,8 @@ repository = "https://github.com/nikhilsaps/luxon"
 
 [dependencies]
 eframe = "0.38"
+# Monochrome emoji (Noto) before the system color-emoji fallback: Jan-like line icons.
+egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
@@ -16,10 +18,11 @@ ureq = { version = "3", features = ["json"] }
 tiny_http = "0.12"
 mistralrs = { version = "0.8", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"], optional = true }
 
 [features]
 # In-process mistral.rs backend. Heavy (~650 crates incl. candle); opt-in.
-mistralrs = ["dep:mistralrs", "dep:tokio"]
+mistralrs = ["dep:mistralrs", "dep:tokio", "dep:tokenizers"]
 
 [profile.release]
 opt-level = 3

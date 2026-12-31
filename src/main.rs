@@ -8,6 +8,7 @@ mod hub;
 mod markdown;
 mod mcp;
 mod model;
+mod provider_api;
 mod providers;
 mod rag;
 mod server;
@@ -20,8 +21,8 @@ use eframe::egui;
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1000.0, 680.0])
-            .with_min_inner_size([560.0, 400.0])
+            .with_inner_size([1240.0, 800.0])
+            .with_min_inner_size([640.0, 420.0])
             .with_title("luxon"),
         ..Default::default()
     };

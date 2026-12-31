@@ -15,6 +15,7 @@ use std::sync::mpsc::Receiver;
 
 use crate::hub::{self, DownloadJob, HubFile, HubModel};
 use crate::providers::Provider;
+use crate::theme as th;
 use crate::engine::EngineConfig;
 use crate::server::LocalServer;
 use crate::store::{self, LocalModel};
@@ -44,15 +45,23 @@ enum MsgAction {
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum SettingsTab {
     General,
-    Logs,
-    Providers,
-    Models,
-    Parameters,
+    Appearance,
     Assistant,
+    Parameters,
+    Models,
     Engine,
     Server,
     Tools,
+    Logs,
     About,
+    /// One remote provider's page (which one: `prov_sel`).
+    Provider,
+}
+
+/// Results of background provider calls (GET /models).
+enum ProvMsg {
+    Test(String, Result<Vec<String>, String>),
+    Fetch(String, Result<Vec<String>, String>),
 }
 
 pub struct LuxonApp {
@@ -108,12 +117,43 @@ pub struct LuxonApp {
     rag_attach_path: String,
     /// Last ingest/retrieval status for the UI.
     rag_status: Option<String>,
+    // ---- UI chrome ----
+    sidebar_open: bool,
+    search_open: bool,
+    focus_search: bool,
+    thread_filter: String,
+    picker_filter: String,
+    show_attach: bool,
+    /// Frame time (seconds), for toasts.
+    now: f64,
+    toast: Option<(String, f64)>,
+    // ---- Provider settings ----
+    prov_sel: Option<String>,
+    prov_show_key: bool,
+    prov_advanced: bool,
+    prov_adding: bool,
+    prov_new_model: String,
+    prov_model_filter: String,
+    prov_confirm_delete: bool,
+    prov_busy: std::collections::BTreeSet<String>,
+    prov_status: std::collections::BTreeMap<String, (bool, String)>,
+    prov_tx: std::sync::mpsc::Sender<ProvMsg>,
+    prov_rx: Receiver<ProvMsg>,
+    // ---- Add-provider dialog ----
+    add_open: bool,
+    add_name: String,
+    add_url: String,
+    add_key: String,
+    add_type: String,
+    add_key_url: String,
 }
 
 impl LuxonApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let settings = store::load_settings();
         crate::theme::install_fonts(&cc.egui_ctx);
+        // Style before the first frame, so its root Ui already has our text styles.
+        crate::theme::apply(&cc.egui_ctx, settings.theme);
         let assistants = store::load_assistants();
         let providers = store::load_providers();
         let threads = store::list_threads();
@@ -124,6 +164,7 @@ impl LuxonApp {
             .unwrap_or_default();
         let local_models =
             store::scan_models(&store::models_dir(&settings.models_dir));
+        let (prov_tx, prov_rx) = std::sync::mpsc::channel();
         let mut app = Self {
             settings,
             assistants,
@@ -174,9 +215,35 @@ impl LuxonApp {
             rag_index: crate::rag::ThreadIndex::default(),
             rag_attach_path: String::new(),
             rag_status: None,
+            sidebar_open: true,
+            search_open: false,
+            focus_search: false,
+            thread_filter: String::new(),
+            picker_filter: String::new(),
+            show_attach: false,
+            now: 0.0,
+            toast: None,
+            prov_sel: None,
+            prov_show_key: false,
+            prov_advanced: false,
+            prov_adding: false,
+            prov_new_model: String::new(),
+            prov_model_filter: String::new(),
+            prov_confirm_delete: false,
+            prov_busy: std::collections::BTreeSet::new(),
+            prov_status: std::collections::BTreeMap::new(),
+            prov_tx,
+            prov_rx,
+            add_open: false,
+            add_name: String::new(),
+            add_url: String::new(),
+            add_key: String::new(),
+            add_type: "openai".to_owned(),
+            add_key_url: String::new(),
         };
         app.rag_enabled = !app.settings.embed_provider.is_empty()
             && !app.settings.embed_model.is_empty();
+        app.show_attach = app.rag_enabled;
         app.reload_rag_index();
         app.mcp.set_timeout(app.mcp_config.mcp_settings.tool_call_timeout_seconds);
         // Connect servers marked active in mcp_config.json.
@@ -537,37 +604,66 @@ impl LuxonApp {
     // ---- rendering ----
 
     fn header(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
+        let p = th::ui_palette(ui);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.heading("luxon");
-            ui.separator();
-            let title = self
-                .active
-                .as_ref()
-                .and_then(|id| self.threads.iter().find(|t| &t.id == id))
-                .map(|t| t.title.as_str())
-                .unwrap_or("new chat");
-            ui.label(egui::RichText::new(title).italics());
+            if !self.sidebar_open && th::icon_button(ui, "\u{00BB}", "Show sidebar (Ctrl B)").clicked() {
+                self.sidebar_open = true;
+            }
+            if self.view != View::Chat {
+                return;
+            }
+            let ready = self.model_ready();
+            th::dot(ui, if ready { p.ok } else { p.muted });
+            self.model_picker(ui);
+            self.assistant_picker(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("settings").clicked() {
-                    self.view = if self.view == View::Settings {
-                        View::Chat
-                    } else {
-                        View::Settings
-                    };
-                }
-                if ui.button("hub").clicked() {
-                    self.view = if self.view == View::Hub {
-                        View::Chat
-                    } else {
-                        View::Hub
-                    };
-                }
-                self.model_picker(ui);
-                self.assistant_picker(ui);
+                ui.add_space(8.0);
+                let title = self
+                    .active
+                    .as_ref()
+                    .and_then(|id| self.threads.iter().find(|t| &t.id == id))
+                    .map(|t| t.title.clone())
+                    .unwrap_or_default();
+                ui.label(egui::RichText::new(truncate(&title, 48)).size(13.0).color(p.muted));
             });
         });
-        ui.add_space(4.0);
+        ui.add_space(6.0);
+    }
+
+    /// True when the selected model can actually run (local, or a provider
+    /// that is enabled and has a key / is a local server).
+    fn model_ready(&self) -> bool {
+        let s = &self.settings;
+        if s.selected_provider.is_empty() || s.selected_model.is_empty() {
+            return false;
+        }
+        if s.selected_provider == "local" {
+            return true;
+        }
+        self.providers
+            .iter()
+            .find(|p| p.id == s.selected_provider)
+            .map(|p| p.is_ready())
+            .unwrap_or(false)
+    }
+
+    /// Friendly label for the model pill: "gpt-4o  OpenAI", "Jan-v3.5-4B".
+    fn picker_label(&self) -> String {
+        let s = &self.settings;
+        if s.selected_provider.is_empty() || s.selected_model.is_empty() {
+            return "Mock engine".to_owned();
+        }
+        if s.selected_provider == "local" {
+            return local_label(&s.selected_model);
+        }
+        let pname = self
+            .providers
+            .iter()
+            .find(|p| p.id == s.selected_provider)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| s.selected_provider.clone());
+        format!("{}  \u{00B7}  {}", truncate(&s.selected_model, 28), pname)
     }
 
     fn assistant_picker(&mut self, ui: &mut egui::Ui) {
@@ -597,24 +693,41 @@ impl LuxonApp {
     }
 
     fn model_picker(&mut self, ui: &mut egui::Ui) {
-        let current = self.engine_label();
+        let label = self.picker_label();
+        let mut pick: Option<(String, String)> = None;
+        let mut manage = false;
+        let cur_p = self.settings.selected_provider.clone();
+        let cur_m = self.settings.selected_model.clone();
+        let filter_id = egui::Id::new("model_picker_filter");
         egui::ComboBox::from_id_salt("model_picker")
-            .selected_text(current)
+            .selected_text(th::mid(label, 14.0))
+            .height(440.0)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show_ui(ui, |ui| {
-                // Mock engine (always available).
-                if ui.selectable_label(false, "mock").clicked() {
-                    self.settings.selected_provider.clear();
-                    self.settings.selected_model.clear();
-                    store::save_settings(&self.settings);
+                ui.set_min_width(320.0);
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.picker_filter)
+                        .id(filter_id)
+                        .hint_text("\u{1F50D} Search models")
+                        .desired_width(f32::INFINITY),
+                );
+                if ui.memory(|m| m.focused().is_none() || m.has_focus(egui::Id::new("composer_input"))) {
+                    r.request_focus();
                 }
-                let mut pick: Option<(String, String)> = None;
-                // Local GGUF models (managed llama.cpp).
+                let f = self.picker_filter.to_lowercase();
+                let hit = |s: &str| f.is_empty() || s.to_lowercase().contains(&f);
+                let mut picked = false;
                 if !self.local_models.is_empty() {
-                    ui.separator();
-                    ui.label(egui::RichText::new("Local (llama.cpp)").strong().weak());
-                    for lm in &self.local_models {
-                        if ui.selectable_label(false, format!("local:{}", lm.name)).clicked() {
-                            pick = Some(("local".to_owned(), lm.path.clone()));
+                    let local: Vec<&LocalModel> =
+                        self.local_models.iter().filter(|lm| hit(&lm.name)).collect();
+                    if !local.is_empty() {
+                        th::section_label(ui, "Local");
+                        for lm in local {
+                            let sel = cur_p == "local" && cur_m == lm.path;
+                            if ui.selectable_label(sel, &lm.name).clicked() {
+                                pick = Some(("local".to_owned(), lm.path.clone()));
+                                picked = true;
+                            }
                         }
                     }
                 }
@@ -622,33 +735,107 @@ impl LuxonApp {
                     if !p.active {
                         continue;
                     }
-                    ui.separator();
-                    ui.label(egui::RichText::new(&p.name).strong().weak());
-                    for m in &p.models {
-                        let label = format!("{}:{}", p.id, m);
-                        if ui.selectable_label(false, label).clicked() {
+                    let ms: Vec<&String> =
+                        p.models.iter().filter(|m| hit(m) || hit(&p.name)).collect();
+                    if ms.is_empty() {
+                        continue;
+                    }
+                    let head = if p.is_ready() { p.name.clone() } else { format!("{} (no API key)", p.name) };
+                    th::section_label(ui, &head);
+                    for m in ms {
+                        let sel = cur_p == p.id && &cur_m == m;
+                        if ui.selectable_label(sel, m.as_str()).clicked() {
                             pick = Some((p.id.clone(), m.clone()));
+                            picked = true;
                         }
                     }
                 }
-                if let Some((pid, m)) = pick {
-                    self.settings.selected_provider = pid;
-                    self.settings.selected_model = m;
-                    store::save_settings(&self.settings);
+                if hit("mock engine") {
+                    th::section_label(ui, "Built-in");
+                    if ui.selectable_label(cur_p.is_empty(), "Mock engine").clicked() {
+                        pick = Some((String::new(), String::new()));
+                        picked = true;
+                    }
+                }
+                ui.separator();
+                if ui.button("\u{2699}  Manage providers").clicked() {
+                    manage = true;
+                    picked = true;
+                }
+                if picked {
+                    ui.close();
                 }
             });
+        if let Some((pid, m)) = pick {
+            self.settings.selected_provider = pid;
+            self.settings.selected_model = m;
+            self.picker_filter.clear();
+            store::save_settings(&self.settings);
+        }
+        if manage {
+            let id = if self.providers.iter().any(|p| p.id == cur_p) { cur_p } else { "openai".to_owned() };
+            self.view = View::Settings;
+            self.select_provider(id);
+        }
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
+        use th::{nav_row, section_label, Lead};
+        let pal = th::ui_palette(ui);
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.label(th::strong("luxon", 18.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if th::icon_button(ui, "\u{00AB}", "Hide sidebar (Ctrl B)").clicked() {
+                    self.sidebar_open = false;
+                }
+            });
+        });
         ui.add_space(6.0);
-        if ui.button("+  New chat").clicked() {
+        if nav_row(ui, Lead::Icon("\u{270F}"), "New Chat", "Ctrl N", None, false).clicked() {
             self.new_thread();
         }
-        ui.separator();
+        if nav_row(ui, Lead::Icon("\u{1F50D}"), "Search", "Ctrl K", None, self.search_open).clicked() {
+            self.search_open = !self.search_open;
+            self.focus_search = self.search_open;
+            if !self.search_open {
+                self.thread_filter.clear();
+            }
+        }
+        if self.search_open {
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.thread_filter)
+                    .id(egui::Id::new("thread_search"))
+                    .hint_text("Search chats")
+                    .desired_width(f32::INFINITY)
+                    .margin(egui::Margin::symmetric(10, 6)),
+            );
+            if self.focus_search {
+                r.request_focus();
+                self.focus_search = false;
+            }
+            if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.search_open = false;
+                self.thread_filter.clear();
+            }
+        }
+        if nav_row(ui, Lead::Icon("\u{1F4E6}"), "Hub", "", None, self.view == View::Hub).clicked() {
+            self.view = View::Hub;
+        }
+        if nav_row(ui, Lead::Icon("\u{2699}"), "Settings", "Ctrl ,", None, self.view == View::Settings)
+            .clicked()
+        {
+            self.view = View::Settings;
+        }
+        ui.add_space(6.0);
+        section_label(ui, "Chats");
 
+        let f = self.thread_filter.trim().to_lowercase();
         let list: Vec<(String, String)> = self
             .threads
             .iter()
+            .filter(|t| f.is_empty() || t.title.to_lowercase().contains(&f))
             .map(|t| (t.id.clone(), t.title.clone()))
             .collect();
 
@@ -658,21 +845,22 @@ impl LuxonApp {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for (id, title) in &list {
+                if list.is_empty() {
                     ui.horizontal(|ui| {
-                        let selected = self.active.as_deref() == Some(id);
-                        if ui.selectable_label(selected, truncate(title, 24)).clicked() {
-                            to_select = Some(id.clone());
-                        }
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                if ui.small_button("x").clicked() {
-                                    to_delete = Some(id.clone());
-                                }
-                            },
-                        );
+                        ui.add_space(10.0);
+                        let msg = if f.is_empty() { "No chats yet" } else { "No matching chats" };
+                        ui.label(egui::RichText::new(msg).size(13.0).color(pal.muted));
                     });
+                }
+                for (id, title) in &list {
+                    let selected = self.active.as_deref() == Some(id) && self.view == View::Chat;
+                    let (open, del) = thread_row(ui, title, selected);
+                    if open {
+                        to_select = Some(id.clone());
+                    }
+                    if del {
+                        to_delete = Some(id.clone());
+                    }
                 }
             });
 
@@ -786,82 +974,152 @@ impl LuxonApp {
         }
     }
 
-    fn chat(&mut self, ui: &mut egui::Ui) {
-        let busy = self.generating.is_some();
-        egui::Panel::bottom("composer").show(ui, |ui| {
-            ui.add_space(6.0);
-            if self.rag_enabled {
-                self.attachments_bar(ui);
+    /// Stop the in-flight generation: dropping the receiver makes the worker
+    /// thread's next send fail, which ends the stream.
+    fn stop_generation(&mut self) {
+        if self.generating.take().is_some() {
+            self.gen_status = None;
+            if let Some(last) = self.messages.last_mut() {
+                if last.text.is_empty() {
+                    last.text = "[stopped]".to_owned();
+                }
             }
-            let p = if ui.visuals().dark_mode {
-                crate::theme::Palette::dark()
-            } else {
-                crate::theme::Palette::light()
-            };
-            egui::Frame::new()
-                .fill(p.surface)
-                .stroke(egui::Stroke::new(1.0, p.border))
-                .corner_radius(egui::CornerRadius::same(18))
-                .inner_margin(egui::Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let resp = ui.add_sized(
-                            [ui.available_width() - 64.0, 24.0],
-                            egui::TextEdit::singleline(&mut self.input)
-                                .frame(egui::Frame::default())
-                                .hint_text(if busy {
-                                    "luxon is replying..."
-                                } else {
-                                    "Message luxon..."
-                                })
-                                .interactive(!busy),
-                        );
-                        let clicked =
-                            ui.add_enabled(!busy, egui::Button::new("Send")).clicked();
-                        let entered = !busy
-                            && resp.lost_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if clicked || entered {
-                            self.submit();
-                            resp.request_focus();
+            self.persist_active();
+        }
+    }
+
+    /// Jan-style composer: rounded card, multiline input (Enter sends,
+    /// Shift+Enter breaks the line), + for attachments, tools chip, round send.
+    fn composer(&mut self, ui: &mut egui::Ui, busy: bool) {
+        let p = th::ui_palette(ui);
+        if self.show_attach {
+            self.attachments_bar(ui);
+        }
+        let input_id = egui::Id::new("composer_input");
+        let focused = ui.memory(|m| m.has_focus(input_id));
+        let enter = focused
+            && ui.input_mut(|i| {
+                !i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+            });
+        let mut send = false;
+        let mut stop = false;
+        let ntools = self.mcp.all_tools().len();
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(egui::Stroke::new(1.0, p.border))
+            .corner_radius(egui::CornerRadius::same(18))
+            .inner_margin(egui::Margin { left: 16, right: 10, top: 12, bottom: 8 })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let resp = ui.add(
+                    egui::TextEdit::multiline(&mut self.input)
+                        .id(input_id)
+                        .frame(egui::Frame::new())
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(if busy { "luxon is replying..." } else { "Ask me anything..." }),
+                );
+                ui.horizontal(|ui| {
+                    if th::round_button(ui, "+", self.show_attach, "Attach documents (RAG)").clicked() {
+                        self.show_attach = !self.show_attach;
+                    }
+                    if ntools > 0 {
+                        let txt = format!("\u{1F527} {ntools} tools");
+                        if ui
+                            .selectable_label(self.mcp_enabled, egui::RichText::new(txt).size(13.0))
+                            .on_hover_text("Let the model call MCP tools")
+                            .clicked()
+                        {
+                            self.mcp_enabled = !self.mcp_enabled;
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let can_send = !busy && !self.input.trim().is_empty();
+                        if th::send_button(ui, can_send, busy).clicked() {
+                            if busy {
+                                stop = true;
+                            } else {
+                                send = true;
+                            }
                         }
                     });
                 });
-            ui.add_space(6.0);
-        });
+                if enter && !busy {
+                    send = true;
+                }
+                // Jan keeps the composer focused: type anywhere and it lands here.
+                if send || ui.memory(|m| m.focused().is_none()) {
+                    resp.request_focus();
+                }
+            });
+        if send {
+            self.submit();
+        }
+        if stop {
+            self.stop_generation();
+        }
+    }
+
+    fn chat(&mut self, ui: &mut egui::Ui) {
+        let busy = self.generating.is_some();
+        let pal = th::ui_palette(ui);
+
+        // New chat: Jan's centered greeting with the composer right under it.
+        if self.messages.is_empty() && !busy {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(pal.bg))
+                .show(ui, |ui| {
+                    let h = ui.available_height();
+                    ui.add_space((h * 0.26).max(24.0));
+                    ui.vertical_centered(|ui| {
+                        ui.label(th::display("How can I help you today?"));
+                        ui.add_space(6.0);
+                        let hint = if self.model_ready() {
+                            format!("Chatting with {}", self.picker_label())
+                        } else {
+                            "Pick a model at the top left, or add a provider in Settings.".to_owned()
+                        };
+                        ui.label(egui::RichText::new(hint).size(13.0).color(pal.muted));
+                    });
+                    ui.add_space(20.0);
+                    centered(ui, 720.0, |ui| self.composer(ui, busy));
+                });
+            return;
+        }
+
+        egui::Panel::bottom("composer")
+            .frame(egui::Frame::new().fill(pal.bg).inner_margin(egui::Margin::symmetric(16, 10)))
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                centered(ui, 760.0, |ui| self.composer(ui, busy));
+            });
 
         let mut action: Option<MsgAction> = None;
         let mut retry = false;
-        egui::CentralPanel::default().show(ui, |ui| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(pal.bg).inner_margin(egui::Margin::symmetric(16, 8)))
+            .show(ui, |ui| {
             if let Some(e) = self.gen_error.clone() {
-                ui.add_space(crate::theme::space::S2);
-                if crate::theme::error_state(ui, &e, "Retry") {
-                    retry = true;
-                }
-                ui.add_space(crate::theme::space::S2);
+                ui.add_space(th::space::S2);
+                centered(ui, 760.0, |ui| {
+                    if th::error_state(ui, &e, "Retry") {
+                        retry = true;
+                    }
+                });
+                ui.add_space(th::space::S2);
             }
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
-                    if self.messages.is_empty() {
-                        crate::theme::empty_state(
-                            ui,
-                            "\u{1F4AC}",
-                            "Start a conversation",
-                            "Type a message below to begin chatting with your model.",
-                        );
-                    }
+                  centered(ui, 760.0, |ui| {
+                    ui.add_space(8.0);
                     let count = self.messages.len();
                     for idx in 0..count {
                         let role = self.messages[idx].role;
                         let is_last = idx + 1 == count;
                         let empty = self.messages[idx].text.is_empty();
-                        let p = if ui.visuals().dark_mode {
-                            crate::theme::Palette::dark()
-                        } else {
-                            crate::theme::Palette::light()
-                        };
+                        let p = pal;
                         let text = self.messages[idx].text.clone();
                         match role {
                             Role::User => {
@@ -869,15 +1127,16 @@ impl LuxonApp {
                                     let max_w = (ui.available_width() * 0.8).max(140.0);
                                     egui::Frame::new()
                                         .fill(p.raised)
-                                        .corner_radius(egui::CornerRadius::same(10))
-                                        .inner_margin(egui::Margin::symmetric(12, 8))
+                                        .corner_radius(egui::CornerRadius::same(14))
+                                        .inner_margin(egui::Margin::symmetric(14, 9))
                                         .show(ui, |ui| {
                                             ui.set_max_width(max_w);
                                             ui.label(egui::RichText::new(&text).color(p.text));
                                         });
                                 });
                                 if !(empty && busy) {
-                                    ui.with_layout(
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(ui.available_width(), 22.0),
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             if !busy && ghost_button(ui, "Delete", p.muted).clicked() {
@@ -909,7 +1168,10 @@ impl LuxonApp {
                                         .gen_status
                                         .clone()
                                         .unwrap_or_else(|| "...".to_owned());
-                                    ui.label(egui::RichText::new(st).italics().color(p.muted));
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(egui::RichText::new(st).italics().color(p.muted));
+                                    });
                                 } else {
                                     crate::markdown::render(ui, &text);
                                 }
@@ -953,8 +1215,9 @@ impl LuxonApp {
                                 }
                             }
                         }
-                        ui.add_space(crate::theme::space::S4);
+                        ui.add_space(th::space::S4);
                     }
+                  });
                 });
         });
 
@@ -1177,159 +1440,847 @@ impl LuxonApp {
     }
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::left("settings_tabs")
-            .default_size(150.0)
+        use th::{nav_row, Lead};
+        let pal = th::ui_palette(ui);
+        let mut go: Option<SettingsTab> = None;
+        let mut go_prov: Option<String> = None;
+        let mut open_add = false;
+        let tab = self.tab;
+        let sel_prov = self.prov_sel.clone();
+        egui::Panel::left("settings_nav")
+            .resizable(false)
+            .exact_size(236.0)
+            .frame(egui::Frame::new().fill(pal.bg).inner_margin(egui::Margin::symmetric(10, 14)))
             .show(ui, |ui| {
-                ui.add_space(6.0);
-                ui.selectable_value(&mut self.tab, SettingsTab::General, "General");
-                ui.selectable_value(&mut self.tab, SettingsTab::Providers, "Providers");
-                ui.selectable_value(&mut self.tab, SettingsTab::Models, "Models");
-                ui.selectable_value(&mut self.tab, SettingsTab::Parameters, "Parameters");
-                ui.selectable_value(&mut self.tab, SettingsTab::Assistant, "Assistant");
-                ui.selectable_value(&mut self.tab, SettingsTab::Engine, "Engine");
-                ui.selectable_value(&mut self.tab, SettingsTab::Server, "Server");
-                ui.selectable_value(&mut self.tab, SettingsTab::Tools, "Tools (MCP)");
-                ui.selectable_value(&mut self.tab, SettingsTab::Logs, "Logs");
-                ui.selectable_value(&mut self.tab, SettingsTab::About, "About");
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add_space(8.0);
+                            ui.label(th::strong("Settings", 18.0));
+                        });
+                        ui.add_space(8.0);
+                        let general = [
+                            (SettingsTab::General, "\u{2699}", "General"),
+                            (SettingsTab::Appearance, "\u{1F3A8}", "Appearance"),
+                            (SettingsTab::Assistant, "\u{1F464}", "Assistants"),
+                            (SettingsTab::Parameters, "\u{1F39A}", "Model Parameters"),
+                            (SettingsTab::Engine, "\u{1F527}", "Engine"),
+                            (SettingsTab::Server, "\u{1F310}", "Local API Server"),
+                            (SettingsTab::Logs, "\u{1F4C4}", "Logs"),
+                            (SettingsTab::About, "\u{2139}", "About"),
+                        ];
+                        for (t, icon, label) in general {
+                            if nav_row(ui, Lead::Icon(icon), label, "", None, tab == t).clicked() {
+                                go = Some(t);
+                            }
+                        }
+                        th::section_label(ui, "INTEGRATIONS");
+                        if nav_row(ui, Lead::Icon("\u{1F50C}"), "MCP Servers", "", None, tab == SettingsTab::Tools)
+                            .clicked()
+                        {
+                            go = Some(SettingsTab::Tools);
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(10.0);
+                            ui.label(th::mid("MODEL PROVIDERS", 12.0).color(pal.muted));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if th::icon_button(ui, "+", "Add a provider").clicked() {
+                                    open_add = true;
+                                }
+                            });
+                        });
+                        let nlocal = self.local_models.len();
+                        let hint = if nlocal > 0 { nlocal.to_string() } else { String::new() };
+                        if nav_row(ui, Lead::Icon("\u{1F5A5}"), "Local (llama.cpp)", &hint, None, tab == SettingsTab::Models)
+                            .on_hover_text("GGUF models on this machine")
+                            .clicked()
+                        {
+                            go = Some(SettingsTab::Models);
+                        }
+                        for p in &self.providers {
+                            let (dot, tip) = if p.is_ready() {
+                                (Some(pal.ok), "On and ready")
+                            } else if p.active {
+                                (Some(pal.warn), "On, but needs an API key")
+                            } else {
+                                (None, "Off")
+                            };
+                            let sel = tab == SettingsTab::Provider && sel_prov.as_deref() == Some(p.id.as_str());
+                            if nav_row(ui, Lead::Avatar(&p.name), &p.name, "", dot, sel)
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
+                                go_prov = Some(p.id.clone());
+                            }
+                        }
+                        ui.add_space(2.0);
+                        if nav_row(ui, Lead::Icon("+"), "Add provider", "", None, false).clicked() {
+                            open_add = true;
+                        }
+                        ui.add_space(8.0);
+                    });
             });
+        if let Some(t) = go {
+            self.tab = t;
+        }
+        if let Some(id) = go_prov {
+            self.select_provider(id);
+        }
+        if open_add {
+            self.open_add_dialog();
+        }
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
-                SettingsTab::General => self.tab_general(ui),
-                SettingsTab::Providers => self.tab_providers(ui),
-                SettingsTab::Models => self.tab_models(ui),
-                SettingsTab::Parameters => self.tab_parameters(ui),
-                SettingsTab::Assistant => self.tab_assistant(ui),
-                SettingsTab::Engine => self.tab_engine(ui),
-                SettingsTab::Server => self.tab_server(ui),
-                SettingsTab::Tools => self.tab_tools(ui),
-                SettingsTab::Logs => self.tab_logs(ui),
-                SettingsTab::About => self.tab_about(ui),
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.bg)
+                    .inner_margin(egui::Margin { left: 28, right: 20, top: 18, bottom: 8 }),
+            )
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        centered(ui, 780.0, |ui| match self.tab {
+                            SettingsTab::General => self.tab_general(ui),
+                            SettingsTab::Appearance => self.tab_appearance(ui),
+                            SettingsTab::Provider => self.tab_provider(ui),
+                            SettingsTab::Models => self.tab_models(ui),
+                            SettingsTab::Parameters => self.tab_parameters(ui),
+                            SettingsTab::Assistant => self.tab_assistant(ui),
+                            SettingsTab::Engine => self.tab_engine(ui),
+                            SettingsTab::Server => self.tab_server(ui),
+                            SettingsTab::Tools => self.tab_tools(ui),
+                            SettingsTab::Logs => self.tab_logs(ui),
+                            SettingsTab::About => self.tab_about(ui),
+                        });
+                        ui.add_space(24.0);
+                    });
             });
-        });
     }
 
     fn tab_general(&mut self, ui: &mut egui::Ui) {
-        ui.heading("General");
-        ui.add_space(8.0);
-        ui.label("Theme");
+        let pal = th::ui_palette(ui);
+        page_title(ui, "General", "Shortcuts and where luxon keeps your data.");
+        th::card(ui, |ui| {
+            th::card_header(ui, "Data", |_| {});
+            let root = store::data_root().display().to_string();
+            th::card_item(ui, "Data folder", &root, |ui| {
+                if th::secondary_button(ui, "Copy path").clicked() {
+                    ui.ctx().copy_text(root.clone());
+                }
+            });
+        });
+        th::card(ui, |ui| {
+            th::card_header(ui, "Keyboard shortcuts", |_| {});
+            let rows = [
+                ("Ctrl N", "New chat"),
+                ("Ctrl K", "Search chats"),
+                ("Ctrl B", "Show / hide sidebar"),
+                ("Ctrl ,", "Open / close settings"),
+                ("Enter", "Send message"),
+                ("Shift Enter", "New line"),
+                ("Esc", "Back to chat"),
+            ];
+            for (i, (k, d)) in rows.iter().enumerate() {
+                if i > 0 {
+                    th::divider(ui);
+                }
+                th::card_item(ui, d, "", |ui| {
+                    egui::Frame::new()
+                        .fill(pal.raised)
+                        .stroke(egui::Stroke::new(1.0, pal.border))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new(*k).monospace().size(12.0).color(pal.text));
+                        });
+                });
+            }
+        });
+    }
+
+    fn tab_appearance(&mut self, ui: &mut egui::Ui) {
+        page_title(ui, "Appearance", "Theme and interface size.");
         let mut changed = false;
-        changed |= ui
-            .radio_value(&mut self.settings.theme, ThemeMode::Dark, "Dark")
-            .changed();
-        changed |= ui
-            .radio_value(&mut self.settings.theme, ThemeMode::Light, "Light")
-            .changed();
-        changed |= ui
-            .radio_value(&mut self.settings.theme, ThemeMode::System, "System")
-            .changed();
-
-        ui.add_space(12.0);
-        ui.label("Appearance");
-        changed |= ui
-            .add(
-                egui::Slider::new(&mut self.settings.font_scale, 0.8..=1.6)
-                    .text("font scale"),
-            )
-            .changed();
-
+        th::card(ui, |ui| {
+            let theme_name = match self.settings.theme {
+                ThemeMode::Dark => "Dark",
+                ThemeMode::Light => "Light",
+                ThemeMode::System => "System",
+            };
+            th::card_item(ui, "Theme", "System currently follows dark.", |ui| {
+                egui::ComboBox::from_id_salt("theme_pick")
+                    .selected_text(theme_name)
+                    .show_ui(ui, |ui| {
+                        changed |= ui.selectable_value(&mut self.settings.theme, ThemeMode::Dark, "Dark").changed();
+                        changed |= ui.selectable_value(&mut self.settings.theme, ThemeMode::Light, "Light").changed();
+                        changed |= ui.selectable_value(&mut self.settings.theme, ThemeMode::System, "System").changed();
+                    });
+            });
+            th::divider(ui);
+            th::card_item(ui, "Interface size", "Scales text and controls. Applies when you let go.", |ui| {
+                let r = ui.add(
+                    egui::Slider::new(&mut self.settings.font_scale, 0.8..=1.6)
+                        .step_by(0.05)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                );
+                if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                    changed = true;
+                }
+            });
+        });
         if changed {
             store::save_settings(&self.settings);
             self.theme_applied = false;
         }
+    }
 
-        ui.add_space(12.0);
-        ui.separator();
-        ui.label(egui::RichText::new("Keyboard shortcuts").strong());
+    /// One remote provider, Jan-style: header with on/off, API key card
+    /// (show/copy, fallback keys, test), connection card, models card
+    /// (fetch / add / use / remove), and delete for custom providers.
+    fn tab_provider(&mut self, ui: &mut egui::Ui) {
+        let pal = th::ui_palette(ui);
+        let Some(id) = self.prov_sel.clone() else {
+            self.tab = SettingsTab::General;
+            return;
+        };
+        let Some(idx) = self.providers.iter().position(|p| p.id == id) else {
+            self.prov_sel = None;
+            self.tab = SettingsTab::General;
+            return;
+        };
+        let busy = self.prov_busy.contains(&id);
+        let status = self.prov_status.get(&id).cloned();
+        let cur_p = self.settings.selected_provider.clone();
+        let cur_m = self.settings.selected_model.clone();
+        let mut changed = false;
+        let mut test = false;
+        let mut fetch = false;
+        let mut use_model: Option<String> = None;
+        let mut delete = false;
+        let mut copied = false;
+        let mut auto_on = false;
+
+        let p = &mut self.providers[idx];
+        let had_key = !p.keys().is_empty();
+
+        // ---- Title row ----
         ui.add_space(4.0);
-        egui::Grid::new("shortcuts").num_columns(2).spacing([24.0, 4.0]).show(ui, |ui| {
-            for (k, d) in [
-                ("Ctrl + N", "New chat"),
-                ("Ctrl + ,", "Toggle settings"),
-                ("Esc", "Back to chat"),
-                ("Enter", "Send message"),
-            ] {
-                ui.monospace(k);
-                ui.label(d);
-                ui.end_row();
+        ui.horizontal(|ui| {
+            th::avatar(ui, &p.name, 36.0);
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.label(th::strong(&p.name, 22.0));
+                let kind = if p.custom { "Custom" } else { "Built-in" };
+                ui.label(th::muted(ui, format!("{} \u{00B7} {kind}", p.format_label())));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if th::toggle(ui, &mut p.active)
+                    .on_hover_text("Show this provider's models in the chat model picker")
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.label(th::muted(ui, if p.active { "On" } else { "Off" }));
+            });
+        });
+        ui.add_space(14.0);
+
+        // ---- API key ----
+        th::card(ui, |ui| {
+            let explore = p.explore_url.clone();
+            th::card_header(ui, "API key", |ui| {
+                if !explore.is_empty() {
+                    ui.hyperlink_to(egui::RichText::new("Get a key \u{2197}").size(13.0), &explore);
+                }
+            });
+            let local = p.is_local();
+            let note = if local {
+                "This is a local server, so a key is optional."
+            } else {
+                "Stored on this machine in providers.json and only sent to this provider."
+            };
+            ui.label(th::muted(ui, note));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 72.0).max(120.0);
+                let hint = if local { "Optional" } else { "Paste your API key" };
+                changed |= ui
+                    .add(
+                        egui::TextEdit::singleline(&mut p.api_key)
+                            .password(!self.prov_show_key)
+                            .hint_text(hint)
+                            .desired_width(w)
+                            .margin(egui::Margin::symmetric(10, 7)),
+                    )
+                    .changed();
+                let eye_tip = if self.prov_show_key { "Hide key" } else { "Show key" };
+                if th::icon_button(ui, "\u{1F441}", eye_tip).clicked() {
+                    self.prov_show_key = !self.prov_show_key;
+                }
+                if th::icon_button(ui, "\u{1F4CB}", "Copy key").clicked() && !p.api_key.is_empty() {
+                    ui.ctx().copy_text(p.api_key.clone());
+                    copied = true;
+                }
+            });
+
+            // Fallback keys (Jan's "Advanced").
+            ui.add_space(6.0);
+            let n_extra = p.extra_keys.iter().filter(|k| !k.trim().is_empty()).count();
+            let arrow = if self.prov_advanced { "\u{25BE}" } else { "\u{25B8}" };
+            let label = if n_extra > 0 {
+                format!("{arrow}  Fallback keys ({n_extra})")
+            } else {
+                format!("{arrow}  Fallback keys")
+            };
+            if ui
+                .add(egui::Button::new(th::mid(label, 13.0).color(pal.muted)).frame(false))
+                .clicked()
+            {
+                self.prov_advanced = !self.prov_advanced;
+            }
+            if self.prov_advanced {
+                ui.label(th::muted(
+                    ui,
+                    "Tried in order when a key is rejected or rate-limited (401 / 402 / 403 / 429).",
+                ));
+                let mut rm: Option<usize> = None;
+                for (i, k) in p.extra_keys.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        let w = (ui.available_width() - 40.0).max(120.0);
+                        changed |= ui
+                            .add(
+                                egui::TextEdit::singleline(k)
+                                    .password(!self.prov_show_key)
+                                    .hint_text(format!("Fallback key {}", i + 1))
+                                    .desired_width(w)
+                                    .margin(egui::Margin::symmetric(10, 6)),
+                            )
+                            .changed();
+                        if th::icon_button(ui, "\u{2715}", "Remove key").clicked() {
+                            rm = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = rm {
+                    p.extra_keys.remove(i);
+                    changed = true;
+                }
+                if th::secondary_button(ui, "+ Add key").clicked() {
+                    p.extra_keys.push(String::new());
+                }
+            }
+
+            ui.add_space(10.0);
+            th::divider(ui);
+            ui.add_space(10.0);
+            let can = local || !p.keys().is_empty();
+            ui.horizontal(|ui| {
+                let r = ui.add_enabled_ui(can && !busy, |ui| th::secondary_button(ui, "Test connection"));
+                if r.inner.clicked() {
+                    test = true;
+                }
+                if busy {
+                    ui.add(egui::Spinner::new().size(16.0));
+                    ui.label(th::muted(ui, "Checking..."));
+                } else if !can {
+                    ui.label(th::muted(ui, "Add a key first."));
+                }
+            });
+            if let (false, Some((ok, msg))) = (busy, &status) {
+                let (icon, color) = if *ok { ("\u{2714}", pal.ok) } else { ("\u{2716}", pal.err) };
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(egui::RichText::new(format!("{icon}  {msg}")).size(13.0).color(color))
+                        .wrap(),
+                );
             }
         });
 
-        ui.add_space(12.0);
-        ui.label("Data folder");
-        ui.monospace(store::data_root().display().to_string());
-    }
-
-    fn tab_providers(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Model Providers");
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(
-                "Enable a provider and paste its API key to chat with its models. \
-                 All endpoints are OpenAI-compatible.",
-            )
-            .weak(),
-        );
-        ui.add_space(10.0);
-
-        let mut changed = false;
-        let mut add_model: Option<(usize, String)> = None;
-        for (i, p) in self.providers.iter_mut().enumerate() {
-            egui::CollapsingHeader::new(format!("{}  ({})", p.name, p.id))
-                .id_salt(format!("prov_{i}"))
-                .show(ui, |ui| {
-                    changed |= ui.checkbox(&mut p.active, "Enabled").changed();
-                    ui.horizontal(|ui| {
-                        ui.label("API key");
-                        changed |= ui
-                            .add(
-                                egui::TextEdit::singleline(&mut p.api_key)
-                                    .password(true)
-                                    .desired_width(320.0)
-                                    .hint_text("sk-..."),
-                            )
-                            .changed();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Base URL");
-                        changed |= ui
-                            .add(
-                                egui::TextEdit::singleline(&mut p.base_url)
-                                    .desired_width(320.0),
-                            )
-                            .changed();
-                    });
-                    if !p.explore_url.is_empty() {
-                        ui.hyperlink_to("Get API key / browse models", &p.explore_url);
-                    }
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new("Models").strong());
-                    let mut remove: Option<usize> = None;
-                    for (mi, m) in p.models.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.monospace(m);
-                            if ui.small_button("x").clicked() {
-                                remove = Some(mi);
-                            }
+        // ---- Connection ----
+        th::card(ui, |ui| {
+            th::card_header(ui, "Connection", |_| {});
+            let desc = if p.is_anthropic() {
+                "Messages API root; luxon calls {base}/messages."
+            } else {
+                "OpenAI-compatible root, usually ending in /v1."
+            };
+            th::card_item(ui, "Base URL", desc, |ui| {
+                changed |= ui
+                    .add(
+                        egui::TextEdit::singleline(&mut p.base_url)
+                            .desired_width(300.0)
+                            .margin(egui::Margin::symmetric(10, 6)),
+                    )
+                    .changed();
+            });
+            if !crate::providers::valid_url(&p.base_url) {
+                ui.label(
+                    egui::RichText::new("Base URL must start with http:// or https://")
+                        .size(12.0)
+                        .color(pal.err),
+                );
+            }
+            if p.custom {
+                th::divider(ui);
+                let fmt = p.format_label();
+                th::card_item(ui, "API format", "How luxon talks to this server.", |ui| {
+                    egui::ComboBox::from_id_salt("prov_fmt")
+                        .selected_text(fmt)
+                        .show_ui(ui, |ui| {
+                            changed |= ui
+                                .selectable_value(&mut p.api_type, "openai".to_owned(), "OpenAI-compatible")
+                                .changed();
+                            changed |= ui
+                                .selectable_value(&mut p.api_type, "anthropic".to_owned(), "Anthropic-compatible")
+                                .changed();
                         });
+                });
+            }
+        });
+
+        // ---- Models ----
+        th::card(ui, |ui| {
+            let n = p.models.len();
+            let can = p.is_local() || !p.keys().is_empty();
+            th::card_header(ui, &format!("Models ({n})"), |ui| {
+                if th::icon_button(ui, "+", "Add a model by id").clicked() {
+                    self.prov_adding = !self.prov_adding;
+                }
+                if busy {
+                    ui.add(egui::Spinner::new().size(16.0));
+                } else {
+                    let r = ui.add_enabled_ui(can, |ui| {
+                        th::icon_button(ui, "\u{1F504}", "Fetch the model list from the provider")
+                    });
+                    if r.inner.clicked() {
+                        fetch = true;
                     }
-                    if let Some(mi) = remove {
-                        p.models.remove(mi);
-                        changed = true;
+                }
+            });
+            ui.label(th::muted(
+                ui,
+                "These show in the chat model picker. \u{1F504} pulls the list from the provider; + adds one by id.",
+            ));
+            if self.prov_adding {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 96.0).max(120.0);
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut self.prov_new_model)
+                            .hint_text("Model id, e.g. gpt-4o-mini")
+                            .desired_width(w)
+                            .margin(egui::Margin::symmetric(10, 6)),
+                    );
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let m = self.prov_new_model.trim().to_owned();
+                    let add = th::primary_button(ui, !m.is_empty(), "Add").clicked() || enter;
+                    if add && !m.is_empty() {
+                        if !p.models.contains(&m) {
+                            p.models.insert(0, m);
+                            changed = true;
+                        }
+                        self.prov_new_model.clear();
                     }
-                    ui.horizontal(|ui| {
-                        if ui.button("+ add model").clicked() {
-                            add_model = Some((i, String::new()));
+                });
+            }
+            if n > 8 {
+                ui.add_space(8.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.prov_model_filter)
+                        .hint_text("\u{1F50D} Filter models")
+                        .desired_width(f32::INFINITY)
+                        .margin(egui::Margin::symmetric(10, 6)),
+                );
+            }
+            ui.add_space(6.0);
+            if n == 0 {
+                ui.add_space(6.0);
+                ui.label(th::muted(
+                    ui,
+                    "No models yet. Click \u{1F504} to fetch them, or + to add one by id.",
+                ));
+            }
+            let f = self.prov_model_filter.trim().to_lowercase();
+            let mut remove: Option<usize> = None;
+            let mut first = true;
+            for (mi, m) in p.models.iter().enumerate() {
+                if !f.is_empty() && !m.to_lowercase().contains(&f) {
+                    continue;
+                }
+                if !first {
+                    th::divider(ui);
+                }
+                first = false;
+                let in_use = cur_p == id && &cur_m == m;
+                ui.horizontal(|ui| {
+                    ui.set_min_height(36.0);
+                    ui.label(th::mid(m.as_str(), 14.0));
+                    if in_use {
+                        pill(ui, "In use", pal.ok);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if th::icon_button(ui, "\u{1F5D1}", "Remove model").clicked() {
+                            remove = Some(mi);
+                        }
+                        if !in_use && th::secondary_button(ui, "Use").clicked() {
+                            use_model = Some(m.clone());
                         }
                     });
                 });
+            }
+            if let Some(mi) = remove {
+                p.models.remove(mi);
+                changed = true;
+            }
+        });
+
+        // ---- Danger zone (custom only) ----
+        if p.custom {
+            th::card(ui, |ui| {
+                th::card_item(ui, "Delete provider", "Removes this provider and its keys from luxon.", |ui| {
+                    if self.prov_confirm_delete {
+                        if th::danger_button(ui, "Yes, delete").clicked() {
+                            delete = true;
+                        }
+                        if th::secondary_button(ui, "Cancel").clicked() {
+                            self.prov_confirm_delete = false;
+                        }
+                    } else if th::danger_button(ui, "Delete").clicked() {
+                        self.prov_confirm_delete = true;
+                    }
+                });
+            });
         }
-        if let Some((i, _)) = add_model {
-            self.providers[i].models.push("new-model".to_owned());
+
+        // Pasting the first key into an "off" provider turns it on.
+        if !had_key && !p.keys().is_empty() && !p.active {
+            p.active = true;
             changed = true;
+            auto_on = true;
         }
+        let pname = p.name.clone();
+
         if changed {
             store::save_providers(&self.providers);
+        }
+        if auto_on {
+            self.show_toast(format!("{pname} is on. Its models now show in the picker."));
+        }
+        if copied {
+            self.show_toast("API key copied");
+        }
+        if test {
+            self.prov_job(&id, false);
+        }
+        if fetch {
+            self.prov_job(&id, true);
+        }
+        if let Some(m) = use_model {
+            if let Some(pp) = self.providers.iter_mut().find(|x| x.id == id) {
+                if !pp.active {
+                    pp.active = true;
+                    store::save_providers(&self.providers);
+                }
+            }
+            self.settings.selected_provider = id.clone();
+            self.settings.selected_model = m.clone();
+            store::save_settings(&self.settings);
+            self.show_toast(format!("Now chatting with {m} ({pname})"));
+        }
+        if delete {
+            self.providers.retain(|x| x.id != id);
+            if self.settings.selected_provider == id {
+                self.settings.selected_provider.clear();
+                self.settings.selected_model.clear();
+                store::save_settings(&self.settings);
+            }
+            store::save_providers(&self.providers);
+            self.prov_status.remove(&id);
+            self.prov_sel = None;
+            self.prov_confirm_delete = false;
+            self.tab = SettingsTab::General;
+            self.show_toast(format!("Deleted {pname}"));
+        }
+    }
+
+    /// Open one provider's settings page.
+    fn select_provider(&mut self, id: String) {
+        if id == "local" {
+            self.tab = SettingsTab::Models;
+            return;
+        }
+        if self.prov_sel.as_deref() != Some(id.as_str()) {
+            self.prov_show_key = false;
+            self.prov_confirm_delete = false;
+            self.prov_adding = false;
+            self.prov_new_model.clear();
+            self.prov_model_filter.clear();
+        }
+        self.prov_sel = Some(id);
+        self.tab = SettingsTab::Provider;
+    }
+
+    /// Background /models call for a provider: a connection test, or a fetch
+    /// that merges new chat-model ids into the provider's list.
+    fn prov_job(&mut self, id: &str, fetch: bool) {
+        let Some(p) = self.providers.iter().find(|p| p.id == id) else {
+            return;
+        };
+        let (base, keys, anth) = (p.base_url.clone(), p.keys(), p.is_anthropic());
+        let tx = self.prov_tx.clone();
+        let pid = id.to_owned();
+        self.prov_busy.insert(pid.clone());
+        std::thread::spawn(move || {
+            let r = crate::provider_api::list_models(&base, &keys, anth);
+            let _ = tx.send(if fetch { ProvMsg::Fetch(pid, r) } else { ProvMsg::Test(pid, r) });
+        });
+    }
+
+    fn prov_poll(&mut self, ctx: &egui::Context) {
+        let mut save = false;
+        let mut toasts: Vec<String> = Vec::new();
+        while let Ok(msg) = self.prov_rx.try_recv() {
+            match msg {
+                ProvMsg::Test(id, res) => {
+                    self.prov_busy.remove(&id);
+                    let st = match res {
+                        Ok(ids) => (true, format!("Connected \u{00B7} {} models available", ids.len())),
+                        Err(e) => (false, e),
+                    };
+                    self.prov_status.insert(id, st);
+                }
+                ProvMsg::Fetch(id, res) => {
+                    self.prov_busy.remove(&id);
+                    match res {
+                        Ok(ids) => {
+                            let total = ids.len();
+                            if let Some(p) = self.providers.iter_mut().find(|p| p.id == id) {
+                                let mut added = 0;
+                                for m in ids.into_iter().filter(|m| crate::provider_api::is_chat_model(m)) {
+                                    if !p.models.contains(&m) {
+                                        p.models.push(m);
+                                        added += 1;
+                                    }
+                                }
+                                if added > 0 {
+                                    save = true;
+                                    toasts.push(format!("Added {added} new model(s) from {}", p.name));
+                                } else {
+                                    toasts.push(
+                                        "No new models found. All available models are already added."
+                                            .to_owned(),
+                                    );
+                                }
+                            }
+                            self.prov_status
+                                .insert(id, (true, format!("Connected \u{00B7} {total} models available")));
+                        }
+                        Err(e) => {
+                            toasts.push("Couldn't fetch models. See the API key card for details.".to_owned());
+                            self.prov_status.insert(id, (false, e));
+                        }
+                    }
+                }
+            }
+            ctx.request_repaint();
+        }
+        if save {
+            store::save_providers(&self.providers);
+        }
+        for t in toasts {
+            self.show_toast(t);
+        }
+        if !self.prov_busy.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), self.now + 3.5));
+    }
+
+    fn toast_overlay(&mut self, ctx: &egui::Context) {
+        let Some((msg, until)) = self.toast.clone() else {
+            return;
+        };
+        if self.now > until {
+            self.toast = None;
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        egui::Area::new(egui::Id::new("luxon_toast"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -28.0))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                let pal = th::ui_palette(ui);
+                egui::Frame::new()
+                    .fill(pal.raised)
+                    .stroke(egui::Stroke::new(1.0, pal.border))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(14, 9))
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(msg).size(13.0).color(pal.text));
+                    });
+            });
+    }
+
+    fn open_add_dialog(&mut self) {
+        self.add_open = true;
+        self.add_name.clear();
+        self.add_url.clear();
+        self.add_key.clear();
+        self.add_key_url.clear();
+        self.add_type = "openai".to_owned();
+    }
+
+    /// Jan's "Add Custom Provider" dialog plus quick-fill presets.
+    fn add_provider_modal(&mut self, ctx: &egui::Context) {
+        if !self.add_open {
+            return;
+        }
+        let mut create = false;
+        let mut cancel = false;
+        let mp = th::palette(self.settings.theme);
+        let frame = egui::Frame::new()
+            .fill(mp.surface)
+            .stroke(egui::Stroke::new(1.0, mp.border))
+            .corner_radius(egui::CornerRadius::same(14))
+            .inner_margin(egui::Margin::same(22));
+        let resp = egui::Modal::new(egui::Id::new("add_provider")).frame(frame).show(ctx, |ui| {
+            let pal = th::ui_palette(ui);
+            ui.set_width(460.0);
+            ui.label(th::strong("Add a provider", 19.0));
+            ui.add_space(2.0);
+            ui.label(th::muted(
+                ui,
+                "Any OpenAI-compatible server works: OpenRouter, Ollama, LM Studio, vLLM, your own gateway.",
+            ));
+            ui.add_space(12.0);
+            ui.label(th::mid("Quick fill", 13.0).color(pal.muted));
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                for pr in crate::providers::presets() {
+                    let on = self.add_name == pr.name && self.add_url == pr.base_url;
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new(pr.name).size(13.0))
+                                .selected(on)
+                                .corner_radius(egui::CornerRadius::same(12)),
+                        )
+                        .clicked()
+                    {
+                        self.add_name = pr.name.to_owned();
+                        self.add_url = pr.base_url.to_owned();
+                        self.add_type = pr.api_type.to_owned();
+                        self.add_key_url = pr.key_url.to_owned();
+                    }
+                }
+            });
+            ui.add_space(12.0);
+            ui.label(th::mid("Name", 13.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.add_name)
+                    .hint_text("e.g. My vLLM box")
+                    .desired_width(f32::INFINITY)
+                    .margin(egui::Margin::symmetric(10, 7)),
+            );
+            ui.add_space(10.0);
+            ui.label(th::mid("API format", 13.0));
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut self.add_type, "openai".to_owned(), "OpenAI-compatible");
+                ui.add_space(8.0);
+                ui.radio_value(&mut self.add_type, "anthropic".to_owned(), "Anthropic-compatible");
+            });
+            ui.add_space(10.0);
+            ui.label(th::mid("Base URL", 13.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.add_url)
+                    .hint_text("https://api.example.com/v1")
+                    .desired_width(f32::INFINITY)
+                    .margin(egui::Margin::symmetric(10, 7)),
+            );
+            let url_ok = crate::providers::valid_url(&self.add_url);
+            let base = crate::providers::normalize_url(&self.add_url);
+            if !self.add_url.trim().is_empty() && !url_ok {
+                ui.label(
+                    egui::RichText::new("Must start with http:// or https://")
+                        .size(12.0)
+                        .color(pal.err),
+                );
+            } else if url_ok {
+                let tail = if self.add_type == "anthropic" { "/messages" } else { "/chat/completions" };
+                ui.label(th::muted(ui, format!("Chat requests go to {base}{tail}")));
+            }
+            ui.add_space(10.0);
+            let local = crate::providers::is_local_url(&self.add_url);
+            ui.horizontal(|ui| {
+                ui.label(th::mid("API key", 13.0));
+                if local {
+                    ui.label(th::muted(ui, "optional for local servers"));
+                }
+                if !self.add_key_url.is_empty() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.hyperlink_to(egui::RichText::new("Get a key \u{2197}").size(13.0), &self.add_key_url);
+                    });
+                }
+            });
+            ui.add(
+                egui::TextEdit::singleline(&mut self.add_key)
+                    .password(true)
+                    .hint_text(if local { "Not needed for local servers" } else { "Paste your API key" })
+                    .desired_width(f32::INFINITY)
+                    .margin(egui::Margin::symmetric(10, 7)),
+            );
+            ui.add_space(16.0);
+            let ok = !self.add_name.trim().is_empty()
+                && url_ok
+                && (local || !self.add_key.trim().is_empty());
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if th::primary_button(ui, ok, "Create").clicked() {
+                        create = true;
+                    }
+                    if th::secondary_button(ui, "Cancel").clicked() {
+                        cancel = true;
+                    }
+                    if !ok {
+                        let why = if self.add_name.trim().is_empty() {
+                            "Give it a name"
+                        } else if !url_ok {
+                            "Enter a valid base URL"
+                        } else {
+                            "Paste an API key"
+                        };
+                        ui.label(th::muted(ui, why));
+                    }
+                });
+            });
+            if ok && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                create = true;
+            }
+        });
+        if resp.should_close() {
+            cancel = true;
+        }
+        if create {
+            let name = self.add_name.trim().to_owned();
+            let url = crate::providers::normalize_url(&self.add_url);
+            let id = crate::providers::slug(&name, &self.providers);
+            let mut p = Provider::custom(&id, &name, &url, &self.add_type, &self.add_key);
+            p.explore_url = self.add_key_url.clone();
+            self.providers.push(p);
+            store::save_providers(&self.providers);
+            self.add_open = false;
+            self.view = View::Settings;
+            self.select_provider(id.clone());
+            self.prov_job(&id, true);
+            self.show_toast(format!("Added {name}. Fetching its models..."));
+        } else if cancel {
+            self.add_open = false;
         }
     }
 
@@ -2070,6 +3021,7 @@ impl LuxonApp {
 impl eframe::App for LuxonApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.now = ctx.input(|i| i.time);
         if !self.theme_applied {
             self.apply_theme(&ctx);
             ctx.set_zoom_factor(self.settings.font_scale.clamp(0.6, 2.0));
@@ -2078,6 +3030,7 @@ impl eframe::App for LuxonApp {
 
         // Global keyboard shortcuts.
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
+            self.view = View::Chat;
             self.new_thread();
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
@@ -2087,7 +3040,16 @@ impl eframe::App for LuxonApp {
                 View::Settings
             };
         }
-        if self.view != View::Chat
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::B)) {
+            self.sidebar_open = !self.sidebar_open;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+            self.sidebar_open = true;
+            self.search_open = true;
+            self.focus_search = true;
+        }
+        if !self.add_open
+            && self.view != View::Chat
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.view = View::Chat;
@@ -2095,20 +3057,41 @@ impl eframe::App for LuxonApp {
 
         self.poll_generation(&ctx);
         self.hub_poll(&ctx);
+        self.prov_poll(&ctx);
         if let Ok(mut c) = self.server_cfg.lock() {
             *c = self.engine_config();
         }
 
-        egui::Panel::top("header").show(ui, |ui| self.header(ui));
-        egui::Panel::left("sidebar")
-            .default_size(220.0)
-            .show(ui, |ui| self.sidebar(ui));
+        let pal = th::ui_palette(ui);
+        if self.sidebar_open {
+            egui::Panel::left("sidebar")
+                .resizable(true)
+                .default_size(244.0)
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(pal.surface).inner_margin(egui::Margin::symmetric(8, 4)))
+                .show(ui, |ui| self.sidebar(ui));
+        }
+        if self.view == View::Chat || !self.sidebar_open {
+            egui::Panel::top("header")
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(pal.bg).inner_margin(egui::Margin::symmetric(12, 2)))
+                .show(ui, |ui| self.header(ui));
+        }
 
-        egui::CentralPanel::default().show(ui, |ui| match self.view {
-            View::Chat => self.chat(ui),
-            View::Hub => self.hub_view(ui),
-            View::Settings => self.settings_page(ui),
-        });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(pal.bg))
+            .show(ui, |ui| match self.view {
+                View::Chat => self.chat(ui),
+                View::Hub => {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(24, 14))
+                        .show(ui, |ui| self.hub_view(ui));
+                }
+                View::Settings => self.settings_page(ui),
+            });
+
+        self.add_provider_modal(&ctx);
+        self.toast_overlay(&ctx);
     }
 }
 
@@ -2137,4 +3120,97 @@ fn truncate(s: &str, n: usize) -> String {
         let t: String = s.chars().take(n).collect();
         format!("{t}...")
     }
+}
+
+/// One chat row in the sidebar: title with a hover-revealed delete button.
+/// Returns (open, delete).
+fn thread_row(ui: &mut egui::Ui, title: &str, selected: bool) -> (bool, bool) {
+    let p = th::ui_palette(ui);
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+    let hovered = ui.rect_contains_pointer(rect);
+    let del_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.right() - 18.0, rect.center().y),
+        egui::vec2(24.0, 24.0),
+    );
+    let del_resp = if hovered {
+        Some(ui.interact(del_rect, resp.id.with("del"), egui::Sense::click()).on_hover_text("Delete chat"))
+    } else {
+        None
+    };
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter_at(rect);
+        let fill = if selected {
+            p.raised
+        } else if hovered {
+            p.raised.gamma_multiply(0.6)
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        painter.rect_filled(rect, egui::CornerRadius::same(8), fill);
+        let right = if hovered { rect.right() - 34.0 } else { rect.right() - 10.0 };
+        let clip = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 10.0, rect.top()),
+            egui::pos2(right, rect.bottom()),
+        );
+        let color = if selected { p.text } else { p.text.gamma_multiply(0.85) };
+        let g = painter.layout_no_wrap(title.to_owned(), egui::FontId::proportional(14.0), color);
+        painter
+            .with_clip_rect(clip)
+            .galley(egui::pos2(rect.left() + 10.0, rect.center().y - g.size().y / 2.0), g, color);
+        if let Some(d) = &del_resp {
+            if d.hovered() {
+                painter.rect_filled(del_rect, egui::CornerRadius::same(6), p.border);
+            }
+            painter.text(
+                del_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "\u{1F5D1}",
+                egui::FontId::proportional(13.0),
+                if d.hovered() { p.err } else { p.muted },
+            );
+        }
+    }
+    let del = del_resp.map(|r| r.clicked()).unwrap_or(false);
+    (resp.clicked() && !del, del)
+}
+
+/// Lay out `add` in a horizontally centered column at most `max_w` wide.
+fn centered<R>(ui: &mut egui::Ui, max_w: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let avail = ui.available_width();
+    let w = avail.min(max_w).max(10.0);
+    let pad = ((avail - w) / 2.0).max(0.0);
+    let spacing = ui.spacing().item_spacing.x;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(pad);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.x = spacing;
+            ui.set_width(w);
+            add(ui)
+        })
+        .inner
+    })
+    .inner
+}
+
+/// Settings page title + muted subtitle.
+fn page_title(ui: &mut egui::Ui, title: &str, desc: &str) {
+    ui.add_space(4.0);
+    ui.label(th::strong(title, 22.0));
+    if !desc.is_empty() {
+        ui.label(th::muted(ui, desc));
+    }
+    ui.add_space(14.0);
+}
+
+/// Small rounded status pill ("In use").
+fn pill(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.18))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(7, 1))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).size(11.0).color(color));
+        });
 }

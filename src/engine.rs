@@ -2,6 +2,7 @@
 //! drains a channel of `GenEvent`s, so swapping MockEngine for a real HTTP /
 //! llama.cpp subprocess / mistral.rs backend changes nothing above.
 
+pub mod anthropic_http;
 pub mod llamacpp;
 pub mod openai_http;
 
@@ -206,19 +207,34 @@ impl EngineConfig {
             }
         }
         if let Some(p) = self.providers.iter().find(|p| p.id == self.provider) {
-            if p.active && !p.api_key.is_empty() {
-                let eng = openai_http::OpenAiHttp::new(
-                    p.base_url.clone(),
-                    p.api_key.clone(),
-                    self.model.clone(),
-                    format!("{}:{}", p.id, self.model),
-                );
-                let eng = match (&self.tool_exec, self.tools.is_empty()) {
-                    (Some(exec), false) => eng.with_tools(self.tools.clone(), exec.clone()),
-                    _ => eng,
-                };
-                return Box::new(eng);
+            if !p.active {
+                return Box::new(NoticeEngine::error(format!(
+                    "{} is turned off. Turn it on in Settings > Model Providers > {}.",
+                    p.name, p.name
+                )));
             }
+            let keys = p.keys();
+            if keys.is_empty() && !p.is_local() {
+                return Box::new(NoticeEngine::error(format!(
+                    "No API key for {}. Paste one in Settings > Model Providers > {}.",
+                    p.name, p.name
+                )));
+            }
+            let label = format!("{}:{}", p.id, self.model);
+            if p.is_anthropic() {
+                return Box::new(anthropic_http::AnthropicHttp::new(
+                    p.base_url.clone(),
+                    keys,
+                    self.model.clone(),
+                    label,
+                ));
+            }
+            let eng = openai_http::OpenAiHttp::new(p.base_url.clone(), keys, self.model.clone(), label);
+            let eng = match (&self.tool_exec, self.tools.is_empty()) {
+                (Some(exec), false) => eng.with_tools(self.tools.clone(), exec.clone()),
+                _ => eng,
+            };
+            return Box::new(eng);
         }
         Box::new(MockEngine::new())
     }
