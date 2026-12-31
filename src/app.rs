@@ -11,13 +11,24 @@ use crate::engine::llamacpp::{LlamaEngine, LlamaManager};
 use crate::engine::openai_http::OpenAiHttp;
 use crate::engine::{Engine, GenEvent, Generation, MockEngine};
 use crate::model::{Assistant, Message, Role, Settings, ThemeMode, Thread};
+use std::sync::mpsc::Receiver;
+
+use crate::hub::{self, DownloadJob, HubFile, HubModel};
 use crate::providers::Provider;
 use crate::store::{self, LocalModel};
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum View {
     Chat,
+    Hub,
     Settings,
+}
+
+/// Messages from background Hub fetches (search / file listing).
+enum HubMsg {
+    Models(Vec<HubModel>),
+    Files(String, Vec<HubFile>),
+    Err(String),
 }
 
 /// A deferred per-message action (collected during rendering, applied after).
@@ -58,6 +69,14 @@ pub struct LuxonApp {
     llama: Arc<Mutex<LlamaManager>>,
     /// Discovered local GGUF models.
     local_models: Vec<LocalModel>,
+    // ---- Hub state ----
+    hub_query: String,
+    hub_models: Vec<HubModel>,
+    hub_selected: Option<String>,
+    hub_files: Vec<HubFile>,
+    hub_status: String,
+    hub_rx: Option<Receiver<HubMsg>>,
+    downloads: Vec<DownloadJob>,
 }
 
 impl LuxonApp {
@@ -88,6 +107,13 @@ impl LuxonApp {
             gen_status: None,
             llama: LlamaManager::shared(),
             local_models,
+            hub_query: String::new(),
+            hub_models: Vec::new(),
+            hub_selected: None,
+            hub_files: Vec::new(),
+            hub_status: String::new(),
+            hub_rx: None,
+            downloads: Vec::new(),
         }
     }
 
@@ -373,6 +399,13 @@ impl LuxonApp {
                         View::Settings
                     };
                 }
+                if ui.button("hub").clicked() {
+                    self.view = if self.view == View::Hub {
+                        View::Chat
+                    } else {
+                        View::Hub
+                    };
+                }
                 self.model_picker(ui);
             });
         });
@@ -580,6 +613,203 @@ impl LuxonApp {
             Some(MsgAction::Regen) => self.regenerate(),
             None => {}
         }
+    }
+
+    // ---- Hub ----
+
+    fn hub_search(&mut self) {
+        let q = self.hub_query.trim().to_owned();
+        self.hub_status = "searching...".to_owned();
+        self.hub_models.clear();
+        self.hub_files.clear();
+        self.hub_selected = None;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.hub_rx = Some(rx);
+        std::thread::spawn(move || {
+            let msg = match hub::search_models(&q) {
+                Ok(m) => HubMsg::Models(m),
+                Err(e) => HubMsg::Err(e),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    fn hub_select(&mut self, id: String) {
+        self.hub_status = format!("loading files for {id}...");
+        self.hub_selected = Some(id.clone());
+        self.hub_files.clear();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.hub_rx = Some(rx);
+        std::thread::spawn(move || {
+            let msg = match hub::list_ggufs(&id) {
+                Ok(f) => HubMsg::Files(id, f),
+                Err(e) => HubMsg::Err(e),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    fn hub_poll(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.hub_rx {
+            match rx.try_recv() {
+                Ok(HubMsg::Models(m)) => {
+                    self.hub_status = format!("{} models", m.len());
+                    self.hub_models = m;
+                    self.hub_rx = None;
+                }
+                Ok(HubMsg::Files(_id, f)) => {
+                    self.hub_status = format!("{} gguf files", f.len());
+                    self.hub_files = f;
+                    self.hub_rx = None;
+                }
+                Ok(HubMsg::Err(e)) => {
+                    self.hub_status = format!("error: {e}");
+                    self.hub_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.hub_rx = None;
+                }
+            }
+        }
+        // Progress the download list; refresh local models when one finishes.
+        if !self.downloads.is_empty() {
+            let before = self.downloads.len();
+            let mut any_done = false;
+            self.downloads.retain(|d| {
+                let done = d.done.load(std::sync::atomic::Ordering::Relaxed);
+                if done {
+                    any_done = true;
+                }
+                !done
+            });
+            if any_done || self.downloads.len() != before {
+                self.refresh_local_models();
+            }
+            if !self.downloads.is_empty() {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn hub_download(&mut self, model_id: &str, filename: &str) {
+        let dir = store::models_dir(&self.settings.models_dir);
+        let job = hub::start_download(model_id, filename, &dir);
+        self.downloads.push(job);
+        self.hub_status = format!("downloading {filename}...");
+    }
+
+    fn hub_view(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        ui.heading("Model Hub");
+        ui.label(
+            egui::RichText::new(
+                "Search HuggingFace for GGUF models and download them into your \
+                 models folder. Downloaded models appear in the model picker.",
+            )
+            .weak(),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let resp = ui.add_sized(
+                [ui.available_width() - 90.0, 26.0],
+                egui::TextEdit::singleline(&mut self.hub_query)
+                    .hint_text("e.g. qwen2.5 7b instruct gguf"),
+            );
+            let go = ui.button("Search").clicked()
+                || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            if go {
+                self.hub_search();
+            }
+        });
+        if !self.hub_status.is_empty() {
+            ui.label(egui::RichText::new(&self.hub_status).small().weak());
+        }
+
+        // Active downloads.
+        if !self.downloads.is_empty() {
+            ui.add_space(6.0);
+            ui.separator();
+            ui.label(egui::RichText::new("Downloads").strong());
+            for d in &self.downloads {
+                let frac = d.fraction();
+                let total = d.total.load(std::sync::atomic::Ordering::Relaxed);
+                let got = d.received.load(std::sync::atomic::Ordering::Relaxed);
+                let gb = |b: u64| b as f64 / 1_073_741_824.0;
+                let text = if total > 0 {
+                    format!("{} ({:.2}/{:.2} GB)", d.filename, gb(got), gb(total))
+                } else {
+                    format!("{} ({:.2} GB)", d.filename, gb(got))
+                };
+                ui.add(egui::ProgressBar::new(frac).text(text));
+            }
+        }
+
+        ui.add_space(6.0);
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // File list for the selected model.
+                if let Some(id) = self.hub_selected.clone() {
+                    ui.horizontal(|ui| {
+                        if ui.button("< back").clicked() {
+                            self.hub_selected = None;
+                            self.hub_files.clear();
+                        }
+                        ui.label(egui::RichText::new(&id).strong());
+                    });
+                    ui.add_space(4.0);
+                    let files = self.hub_files.clone();
+                    for f in &files {
+                        ui.horizontal(|ui| {
+                            let gb = f.size as f64 / 1_073_741_824.0;
+                            let label = if f.size > 0 {
+                                format!("{}  ({:.2} GB)", f.filename, gb)
+                            } else {
+                                f.filename.clone()
+                            };
+                            ui.label(label);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Download").clicked() {
+                                        self.hub_download(&id, &f.filename);
+                                    }
+                                },
+                            );
+                        });
+                    }
+                } else {
+                    // Model search results.
+                    let models = self.hub_models.clone();
+                    for m in &models {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(false, egui::RichText::new(&m.id).monospace())
+                                .clicked()
+                            {
+                                self.hub_select(m.id.clone());
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "\u{2193} {}  \u{2665} {}",
+                                            m.downloads, m.likes
+                                        ))
+                                        .small()
+                                        .weak(),
+                                    );
+                                },
+                            );
+                        });
+                    }
+                }
+            });
     }
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
@@ -908,6 +1138,7 @@ impl eframe::App for LuxonApp {
         }
 
         self.poll_generation(&ctx);
+        self.hub_poll(&ctx);
 
         egui::Panel::top("header").show(ui, |ui| self.header(ui));
         egui::Panel::left("sidebar")
@@ -916,6 +1147,7 @@ impl eframe::App for LuxonApp {
 
         egui::CentralPanel::default().show(ui, |ui| match self.view {
             View::Chat => self.chat(ui),
+            View::Hub => self.hub_view(ui),
             View::Settings => self.settings_page(ui),
         });
     }
