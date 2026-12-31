@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use crate::engine::llamacpp::{LlamaEngine, LlamaManager};
 use crate::engine::openai_http::OpenAiHttp;
 use crate::engine::{Engine, GenEvent, Generation, MockEngine};
-use crate::model::{Assistant, Message, Role, Settings, ThemeMode, Thread};
+use crate::model::{AttachKind, Assistant, Attachment, Message, Role, Settings, ThemeMode, Thread};
+use crate::extensions::{self as ext, Extension};
 use std::sync::mpsc::Receiver;
 
 use crate::hub::{self, DownloadJob, HubFile, HubModel};
@@ -54,6 +55,7 @@ enum SettingsTab {
     Tools,
     Logs,
     About,
+    Extensions,
     /// One remote provider's page (which one: `prov_sel`).
     Provider,
 }
@@ -146,12 +148,30 @@ pub struct LuxonApp {
     add_key: String,
     add_type: String,
     add_key_url: String,
+    // ---- Attachments (images / files on the next message) ----
+    pending: Vec<Attachment>,
+    attach_err: Option<String>,
+    // ---- Extensions ----
+    extensions: Vec<Extension>,
+    ext_errors: Vec<(String, String)>,
+    ext_status: Option<(bool, String)>,
+    ext_new_open: bool,
+    ext_new_name: String,
+    ext_new_text: String,
+    ext_confirm_remove: Option<String>,
+    // ---- Downloads ----
+    /// Leftover `.part` files: (repo, file, bytes) -> "Resume".
+    partials: Vec<(String, String, u64)>,
+    /// Also fetch the repo's vision projector with a model.
+    hub_with_mmproj: bool,
 }
 
 impl LuxonApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let settings = store::load_settings();
         crate::theme::install_fonts(&cc.egui_ctx);
+        // file:// image loader for attachment thumbnails.
+        egui_extras::install_image_loaders(&cc.egui_ctx);
         // Style before the first frame, so its root Ui already has our text styles.
         crate::theme::apply(&cc.egui_ctx, settings.theme);
         let assistants = store::load_assistants();
@@ -240,7 +260,20 @@ impl LuxonApp {
             add_key: String::new(),
             add_type: "openai".to_owned(),
             add_key_url: String::new(),
+            pending: Vec::new(),
+            attach_err: None,
+            extensions: Vec::new(),
+            ext_errors: Vec::new(),
+            ext_status: None,
+            ext_new_open: false,
+            ext_new_name: String::new(),
+            ext_new_text: String::new(),
+            ext_confirm_remove: None,
+            partials: Vec::new(),
+            hub_with_mmproj: true,
         };
+        app.reload_extensions();
+        app.refresh_partials();
         app.rag_enabled = !app.settings.embed_provider.is_empty()
             && !app.settings.embed_model.is_empty();
         app.show_attach = app.rag_enabled;
@@ -276,6 +309,7 @@ impl LuxonApp {
                 let mut t: Vec<serde_json::Value> = Vec::new();
                 if self.mcp_enabled {
                     t.extend(self.mcp.all_tools().iter().map(|x| x.to_openai()));
+                    t.extend(ext::builtin_tool_defs(&self.enabled_builtins()));
                 }
                 let rag = self.rag_state();
                 if rag.is_some() && !self.rag_index.files.is_empty() {
@@ -286,7 +320,7 @@ impl LuxonApp {
             tool_exec: {
                 let rag = self.rag_state();
                 let rag_active = rag.is_some() && !self.rag_index.files.is_empty();
-                if self.mcp_enabled || rag_active {
+                let inner = if self.mcp_enabled || rag_active {
                     Some(crate::rag::make_router(
                         self.mcp.clone(),
                         if rag_active { rag } else { None },
@@ -294,6 +328,12 @@ impl LuxonApp {
                     ))
                 } else {
                     None
+                };
+                let builtins = if self.mcp_enabled { self.enabled_builtins() } else { Default::default() };
+                if builtins.is_empty() {
+                    inner
+                } else {
+                    Some(Arc::new(ext::ExtRouter { enabled: builtins, inner }) as Arc<dyn crate::mcp::ToolExec>)
                 }
             },
             local_engine: if self.settings.selected_provider == "local" {
@@ -327,6 +367,83 @@ impl LuxonApp {
                 }
             }
         }
+    }
+
+    // ---- extensions ----
+
+    fn reload_extensions(&mut self) {
+        let root = ext::extensions_dir();
+        let _ = std::fs::create_dir_all(&root);
+        let (exts, errs) = ext::load_all(&root);
+        self.extensions = exts;
+        self.ext_errors = errs;
+        // Start enabled MCP-kind extensions that aren't running yet.
+        let todo: Vec<(String, crate::mcp::McpServerConfig)> = self
+            .extensions
+            .iter()
+            .filter(|e| ext::is_enabled(&self.settings.extensions, e))
+            .filter_map(|e| e.mcp_config().map(|c| (e.server_name(), c)))
+            .filter(|(n, _)| !self.mcp.is_connected(n))
+            .collect();
+        for (name, cfg) in todo {
+            let st = match self.mcp.connect(&name, &cfg) {
+                Ok(n) => format!("connected ({n} tools)"),
+                Err(e) => format!("error: {e}"),
+            };
+            self.mcp_status.insert(name, st);
+        }
+    }
+
+    fn ext_enabled(&self, e: &Extension) -> bool {
+        ext::is_enabled(&self.settings.extensions, e)
+    }
+
+    /// Ids of enabled built-in extensions (their tools run in-process).
+    fn enabled_builtins(&self) -> std::collections::BTreeSet<String> {
+        self.extensions
+            .iter()
+            .filter(|e| e.builtin() && self.ext_enabled(e))
+            .map(|e| e.id().to_owned())
+            .collect()
+    }
+
+    fn set_ext_enabled(&mut self, id: &str, on: bool) {
+        self.settings.extensions.insert(id.to_owned(), on);
+        store::save_settings(&self.settings);
+        if let Some(e) = self.extensions.iter().find(|e| e.id() == id).cloned() {
+            if let Some(cfg) = e.mcp_config() {
+                let name = e.server_name();
+                if on {
+                    let st = match self.mcp.connect(&name, &cfg) {
+                        Ok(n) => format!("connected ({n} tools)"),
+                        Err(err) => format!("error: {err}"),
+                    };
+                    self.mcp_status.insert(name, st);
+                } else {
+                    self.mcp.disconnect(&name);
+                    self.mcp_status.remove(&name);
+                }
+            }
+        }
+    }
+
+    /// System-prompt additions from enabled extensions.
+    fn ext_instructions(&self) -> String {
+        self.extensions
+            .iter()
+            .filter(|e| self.ext_enabled(e) && !e.manifest.instructions.trim().is_empty())
+            .map(|e| e.manifest.instructions.trim().to_owned())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    fn refresh_partials(&mut self) {
+        let dir = store::models_dir(&self.settings.models_dir);
+        let active: Vec<String> = self.downloads.iter().filter(|d| !d.is_done()).map(|d| d.filename.clone()).collect();
+        self.partials = hub::partial_downloads(&dir)
+            .into_iter()
+            .filter(|(_, f, _)| !active.contains(f))
+            .collect();
     }
 
     fn refresh_local_models(&mut self) {
@@ -439,14 +556,20 @@ impl LuxonApp {
             return;
         }
         let text = self.input.trim().to_owned();
-        if text.is_empty() {
+        if text.is_empty() && self.pending.is_empty() {
             return;
         }
         self.input.clear();
+        let attachments = std::mem::take(&mut self.pending);
+        self.attach_err = None;
 
         // Create a thread on first message.
         if self.active.is_none() {
-            let title: String = text.chars().take(40).collect();
+            let title: String = if text.is_empty() {
+                attachments.first().map(|a| a.name.clone()).unwrap_or_default()
+            } else {
+                text.chars().take(40).collect()
+            };
             let mut t = Thread::new(title, self.engine_label());
             let idx = self.active_asst.min(self.assistants.len().saturating_sub(1));
             t.assistant_id = self.assistants[idx].id.clone();
@@ -457,7 +580,9 @@ impl LuxonApp {
             self.messages.clear();
         }
 
-        self.messages.push(Message::new(Role::User, text));
+        let mut msg = Message::new(Role::User, text);
+        msg.attachments = attachments;
+        self.messages.push(msg);
         self.start_generation();
     }
 
@@ -468,9 +593,16 @@ impl LuxonApp {
         self.messages.push(Message::new(Role::Assistant, String::new()));
         self.persist_active();
         let idx = self.active_asst.min(self.assistants.len().saturating_sub(1));
-        let system = self.assistants[idx]
+        let mut system = self.assistants[idx]
             .instructions
-            .replace("{{current_date}}", "2026-12-31");
+            .replace("{{current_date}}", &ext::today());
+        let extra = self.ext_instructions();
+        if !extra.is_empty() {
+            if !system.trim().is_empty() {
+                system.push_str("\n\n");
+            }
+            system.push_str(&extra);
+        }
         let params = self.assistants[idx].parameters.clone();
         // History excludes the empty placeholder we just pushed.
         let history = self.messages[..self.messages.len() - 1].to_vec();
@@ -511,6 +643,7 @@ impl LuxonApp {
             return;
         }
         self.input = self.messages[idx].text.clone();
+        self.pending = self.messages[idx].attachments.clone();
         self.messages.truncate(idx);
         self.persist_active();
     }
@@ -616,7 +749,6 @@ impl LuxonApp {
             let ready = self.model_ready();
             th::dot(ui, if ready { p.ok } else { p.muted });
             self.model_picker(ui);
-            self.assistant_picker(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
                 let title = self
@@ -652,10 +784,11 @@ impl LuxonApp {
     fn picker_label(&self) -> String {
         let s = &self.settings;
         if s.selected_provider.is_empty() || s.selected_model.is_empty() {
-            return "Mock engine".to_owned();
+            return "Select a model".to_owned();
         }
         if s.selected_provider == "local" {
-            return local_label(&s.selected_model);
+            let name = local_label(&s.selected_model);
+            return if self.model_vision() { format!("{name}  \u{00B7} vision") } else { name };
         }
         let pname = self
             .providers
@@ -666,12 +799,26 @@ impl LuxonApp {
         format!("{}  \u{00B7}  {}", truncate(&s.selected_model, 28), pname)
     }
 
+    /// Can the selected model take images? Local: only with an mmproj next
+    /// to it. Cloud: assume yes (the API says no if not).
+    fn model_vision(&self) -> bool {
+        let s = &self.settings;
+        if s.selected_provider.is_empty() || s.selected_model.is_empty() {
+            return false;
+        }
+        if s.selected_provider == "local" {
+            return store::find_mmproj(&s.selected_model).is_some();
+        }
+        true
+    }
+
+    /// Composer chip to switch assistant; only shown with 2+ assistants.
     fn assistant_picker(&mut self, ui: &mut egui::Ui) {
         let idx = self.active_asst.min(self.assistants.len().saturating_sub(1));
         let name = self.assistants[idx].name.clone();
         let mut pick: Option<usize> = None;
-        egui::ComboBox::from_id_salt("header_asst")
-            .selected_text(name)
+        egui::ComboBox::from_id_salt("composer_asst")
+            .selected_text(egui::RichText::new(format!("\u{1F464} {name}")).size(13.0))
             .show_ui(ui, |ui| {
                 for (i, a) in self.assistants.iter().enumerate() {
                     if ui.selectable_label(i == idx, a.name.clone()).clicked() {
@@ -724,7 +871,16 @@ impl LuxonApp {
                         th::section_label(ui, "Local");
                         for lm in local {
                             let sel = cur_p == "local" && cur_m == lm.path;
-                            if ui.selectable_label(sel, &lm.name).clicked() {
+                            let label = if lm.vision {
+                                format!("{}   \u{00B7} vision", lm.name)
+                            } else {
+                                lm.name.clone()
+                            };
+                            if ui
+                                .selectable_label(sel, label)
+                                .on_hover_text(if lm.vision { "Can read images (has a vision projector)" } else { "Text only" })
+                                .clicked()
+                            {
                                 pick = Some(("local".to_owned(), lm.path.clone()));
                                 picked = true;
                             }
@@ -752,7 +908,11 @@ impl LuxonApp {
                 }
                 if hit("mock engine") {
                     th::section_label(ui, "Built-in");
-                    if ui.selectable_label(cur_p.is_empty(), "Mock engine").clicked() {
+                    if ui
+                        .selectable_label(cur_p.is_empty(), "Mock engine (demo replies)")
+                        .on_hover_text("Echo-style replies for trying the UI without a model")
+                        .clicked()
+                    {
                         pick = Some((String::new(), String::new()));
                         picked = true;
                     }
@@ -820,8 +980,23 @@ impl LuxonApp {
                 self.thread_filter.clear();
             }
         }
-        if nav_row(ui, Lead::Icon("\u{1F4E6}"), "Hub", "", None, self.view == View::Hub).clicked() {
+        let dl_hint = self
+            .download_progress()
+            .map(|f| format!("\u{2193} {:.0}%", f * 100.0))
+            .unwrap_or_default();
+        let dl_failed = self.downloads.iter().any(|d| d.is_done() && d.error().is_some() && !d.was_cancelled());
+        let hub_row = nav_row(
+            ui,
+            Lead::Icon("\u{1F4E6}"),
+            "Hub",
+            &dl_hint,
+            if dl_failed { Some(pal.err) } else { None },
+            self.view == View::Hub,
+        );
+        let hub_row = if dl_hint.is_empty() { hub_row } else { hub_row.on_hover_text("Downloading; click to see progress") };
+        if hub_row.clicked() {
             self.view = View::Hub;
+            self.refresh_partials();
         }
         if nav_row(ui, Lead::Icon("\u{2699}"), "Settings", "Ctrl ,", None, self.view == View::Settings)
             .clicked()
@@ -1003,38 +1178,97 @@ impl LuxonApp {
             });
         let mut send = false;
         let mut stop = false;
-        let ntools = self.mcp.all_tools().len();
+        let mut pick = false;
+        let ntools = self.mcp.all_tools().len() + ext::builtin_tool_defs(&self.enabled_builtins()).len();
+        // Drag-and-drop anywhere in the window attaches the files.
+        let (dropped, hovering) = ui.ctx().input(|i| {
+            (
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .collect::<Vec<std::path::PathBuf>>(),
+                !i.raw.hovered_files.is_empty(),
+            )
+        });
+        for path in dropped {
+            self.add_attachment(&path);
+        }
+        let border = if hovering { p.accent } else { p.border };
         egui::Frame::new()
             .fill(p.surface)
-            .stroke(egui::Stroke::new(1.0, p.border))
+            .stroke(egui::Stroke::new(if hovering { 2.0 } else { 1.0 }, border))
             .corner_radius(egui::CornerRadius::same(18))
             .inner_margin(egui::Margin { left: 16, right: 10, top: 12, bottom: 8 })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                if !self.pending.is_empty() {
+                    let pend = self.pending.clone();
+                    if let Some(i) = attachment_view(ui, &pend, 64.0, true) {
+                        self.pending.remove(i);
+                    }
+                    if pend.iter().any(|a| a.kind == AttachKind::Image) && !self.model_vision() {
+                        ui.label(
+                            egui::RichText::new(
+                                "This model can't see images. Pick one marked \u{00B7} vision, or a cloud model.",
+                            )
+                            .size(12.0)
+                            .color(p.warn),
+                        );
+                    }
+                    ui.add_space(4.0);
+                }
+                if let Some(e) = self.attach_err.clone() {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(e).size(12.0).color(p.err));
+                        if ghost_button(ui, "\u{00D7}", p.muted).clicked() {
+                            self.attach_err = None;
+                        }
+                    });
+                }
+                let hint = if hovering {
+                    "Drop to attach"
+                } else if busy {
+                    "luxon is replying..."
+                } else {
+                    "Ask me anything..."
+                };
                 let resp = ui.add(
                     egui::TextEdit::multiline(&mut self.input)
                         .id(input_id)
                         .frame(egui::Frame::new())
                         .desired_rows(2)
                         .desired_width(f32::INFINITY)
-                        .hint_text(if busy { "luxon is replying..." } else { "Ask me anything..." }),
+                        .hint_text(hint),
                 );
                 ui.horizontal(|ui| {
-                    if th::round_button(ui, "+", self.show_attach, "Attach documents (RAG)").clicked() {
+                    if th::round_button(ui, "+", false, "Attach images or files (or drop them here)").clicked() {
+                        pick = true;
+                    }
+                    if self.rag_enabled
+                        && ui
+                            .selectable_label(self.show_attach, egui::RichText::new("\u{1F4DA} Docs").size(13.0))
+                            .on_hover_text("Index documents for retrieval (RAG)")
+                            .clicked()
+                    {
                         self.show_attach = !self.show_attach;
+                    }
+                    if self.assistants.len() > 1 {
+                        self.assistant_picker(ui);
                     }
                     if ntools > 0 {
                         let txt = format!("\u{1F527} {ntools} tools");
                         if ui
                             .selectable_label(self.mcp_enabled, egui::RichText::new(txt).size(13.0))
-                            .on_hover_text("Let the model call MCP tools")
+                            .on_hover_text("Let the model use tools (extensions + MCP servers)")
                             .clicked()
                         {
                             self.mcp_enabled = !self.mcp_enabled;
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let can_send = !busy && !self.input.trim().is_empty();
+                        let can_send = !busy && (!self.input.trim().is_empty() || !self.pending.is_empty());
                         if th::send_button(ui, can_send, busy).clicked() {
                             if busy {
                                 stop = true;
@@ -1052,11 +1286,49 @@ impl LuxonApp {
                     resp.request_focus();
                 }
             });
+        if pick {
+            self.pick_attachments();
+        }
         if send {
             self.submit();
         }
         if stop {
             self.stop_generation();
+        }
+    }
+
+    /// Native file dialog for images / documents.
+    fn pick_attachments(&mut self) {
+        let mut all: Vec<&str> = crate::attach::IMAGE_EXTS.to_vec();
+        all.extend_from_slice(crate::attach::DOC_EXTS);
+        let picked = rfd::FileDialog::new()
+            .set_title("Attach images or files")
+            .add_filter("Images and documents", &all)
+            .add_filter("Images", crate::attach::IMAGE_EXTS)
+            .add_filter("Documents and code", crate::attach::DOC_EXTS)
+            .add_filter("All files", &["*"])
+            .pick_files();
+        for p in picked.unwrap_or_default() {
+            self.add_attachment(&p);
+        }
+    }
+
+    fn add_attachment(&mut self, path: &std::path::Path) {
+        const MAX: usize = 10;
+        if self.pending.len() >= MAX {
+            self.attach_err = Some(format!("Up to {MAX} attachments per message."));
+            return;
+        }
+        let key = path.to_string_lossy().to_string();
+        if self.pending.iter().any(|a| a.kind == AttachKind::File && a.path == key) {
+            return;
+        }
+        match crate::attach::load(path) {
+            Ok(a) => {
+                self.pending.push(a);
+                self.attach_err = None;
+            }
+            Err(e) => self.attach_err = Some(e),
         }
     }
 
@@ -1121,6 +1393,7 @@ impl LuxonApp {
                         let empty = self.messages[idx].text.is_empty();
                         let p = pal;
                         let text = self.messages[idx].text.clone();
+                        let atts = self.messages[idx].attachments.clone();
                         match role {
                             Role::User => {
                                 ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
@@ -1131,7 +1404,12 @@ impl LuxonApp {
                                         .inner_margin(egui::Margin::symmetric(14, 9))
                                         .show(ui, |ui| {
                                             ui.set_max_width(max_w);
-                                            ui.label(egui::RichText::new(&text).color(p.text));
+                                            if !atts.is_empty() {
+                                                attachment_view(ui, &atts, 180.0, false);
+                                            }
+                                            if !text.is_empty() {
+                                                ui.label(egui::RichText::new(&text).color(p.text));
+                                            }
                                         });
                                 });
                                 if !(empty && busy) {
@@ -1292,31 +1570,188 @@ impl LuxonApp {
                 }
             }
         }
-        // Progress the download list; refresh local models when one finishes.
+        // Downloads run on their own threads; this only watches them, from
+        // any view. Successes drop off with a toast; failures stay listed
+        // (with the reason + Retry) until dismissed.
         if !self.downloads.is_empty() {
-            let before = self.downloads.len();
-            let mut any_done = false;
-            self.downloads.retain(|d| {
-                let done = d.done.load(std::sync::atomic::Ordering::Relaxed);
-                if done {
-                    any_done = true;
+            let mut msgs: Vec<String> = Vec::new();
+            let mut changed = false;
+            for d in &mut self.downloads {
+                if d.is_done() && !d.notified {
+                    d.notified = true;
+                    changed = true;
+                    match d.error() {
+                        None => msgs.push(format!("Downloaded {}", d.filename)),
+                        Some(_) if d.was_cancelled() => {}
+                        Some(e) => msgs.push(format!("{} stopped: {e}", d.filename)),
+                    }
                 }
-                !done
-            });
-            if any_done || self.downloads.len() != before {
-                self.refresh_local_models();
             }
-            if !self.downloads.is_empty() {
-                ctx.request_repaint();
+            self.downloads.retain(|d| !(d.is_done() && d.error().is_none()));
+            if changed {
+                self.refresh_local_models();
+                self.refresh_partials();
+            }
+            for m in msgs {
+                self.show_toast(m);
+            }
+            if self.downloads.iter().any(|d| !d.is_done()) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
             }
         }
     }
 
     fn hub_download(&mut self, model_id: &str, filename: &str) {
+        if self.downloads.iter().any(|d| !d.is_done() && d.filename == filename && d.model_id == model_id) {
+            return;
+        }
+        // A retry replaces the failed row.
+        self.downloads.retain(|d| !(d.filename == filename && d.model_id == model_id));
         let dir = store::models_dir(&self.settings.models_dir);
-        let job = hub::start_download(model_id, filename, &dir);
+        let tok = Some(self.settings.hf_token.clone()).filter(|t| !t.trim().is_empty());
+        let job = hub::start_download(model_id, filename, &dir, tok);
         self.downloads.push(job);
+        self.refresh_partials();
         self.hub_status = format!("downloading {filename}...");
+    }
+
+    /// Model download + (optionally) the repo's vision projector, unless it
+    /// is already on disk.
+    fn hub_download_with_vision(&mut self, model_id: &str, filename: &str) {
+        self.hub_download(model_id, filename);
+        if !self.hub_with_mmproj || hub::is_mmproj(filename) {
+            return;
+        }
+        let Some(mm) = hub::pick_mmproj(&self.hub_files).map(|f| f.filename.clone()) else { return };
+        let dir = store::models_dir(&self.settings.models_dir);
+        if !hub::local_path(&dir, model_id, &mm).exists() {
+            self.hub_download(model_id, &mm);
+        }
+    }
+
+    /// Overall progress of running downloads, 0..1 (None when idle).
+    fn download_progress(&self) -> Option<f32> {
+        let running: Vec<&DownloadJob> = self.downloads.iter().filter(|d| !d.is_done()).collect();
+        if running.is_empty() {
+            return None;
+        }
+        let ord = std::sync::atomic::Ordering::Relaxed;
+        let total: u64 = running.iter().map(|d| d.total.load(ord)).sum();
+        let got: u64 = running.iter().map(|d| d.received.load(ord)).sum();
+        Some(if total == 0 { 0.0 } else { (got as f64 / total as f64) as f32 })
+    }
+
+    /// Running / failed downloads and resumable leftovers.
+    fn downloads_panel(&mut self, ui: &mut egui::Ui) {
+        if self.downloads.is_empty() && self.partials.is_empty() {
+            return;
+        }
+        let pal = th::ui_palette(ui);
+        let ord = std::sync::atomic::Ordering::Relaxed;
+        let gb = |b: u64| b as f64 / 1_073_741_824.0;
+        let mut cancel: Option<usize> = None;
+        let mut retry: Option<(String, String)> = None;
+        let mut dismiss: Option<usize> = None;
+        let mut drop_part: Option<(String, String)> = None;
+        ui.add_space(8.0);
+        th::card(ui, |ui| {
+            th::card_header(ui, "Downloads", |_| {});
+            ui.label(
+                egui::RichText::new("Downloads keep going while you chat or change pages. Closing luxon pauses them; they resume from where they stopped.")
+                    .size(12.0)
+                    .color(pal.muted),
+            );
+            ui.add_space(4.0);
+            for (i, d) in self.downloads.iter().enumerate() {
+                th::divider(ui);
+                let got = d.received.load(ord);
+                let total = d.total.load(ord);
+                let err = d.error();
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(&d.filename).size(13.5).color(pal.text));
+                        ui.label(egui::RichText::new(&d.model_id).size(11.5).color(pal.muted));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if d.is_done() {
+                            if th::secondary_button(ui, "Dismiss").clicked() {
+                                dismiss = Some(i);
+                            }
+                            let label = if d.was_cancelled() { "Resume" } else { "Retry" };
+                            if th::secondary_button(ui, label).clicked() {
+                                retry = Some((d.model_id.clone(), d.filename.clone()));
+                            }
+                        } else if th::secondary_button(ui, "Cancel").on_hover_text("Stops and keeps the partial file, so it can resume").clicked() {
+                            cancel = Some(i);
+                        }
+                    });
+                });
+                match (&err, d.is_done()) {
+                    (Some(_), true) if d.was_cancelled() => {
+                        ui.label(egui::RichText::new(format!("Paused at {:.2} of {:.2} GB", gb(got), gb(total))).size(12.0).color(pal.muted));
+                    }
+                    (Some(e), true) => {
+                        ui.label(egui::RichText::new(e).size(12.0).color(pal.err));
+                    }
+                    _ => {
+                        let speed = d.speed();
+                        let left = if speed > 1.0 && total > got {
+                            let secs = ((total - got) as f64 / speed) as u64;
+                            if secs >= 60 { format!(" \u{00B7} {}m {}s left", secs / 60, secs % 60) } else { format!(" \u{00B7} {secs}s left") }
+                        } else {
+                            String::new()
+                        };
+                        let text = if total > 0 {
+                            format!("{:.2} / {:.2} GB \u{00B7} {:.1} MB/s{left}", gb(got), gb(total), speed / 1_048_576.0)
+                        } else {
+                            "connecting...".to_owned()
+                        };
+                        ui.add(egui::ProgressBar::new(d.fraction()).text(text).desired_height(16.0));
+                    }
+                }
+            }
+            for (repo, file, bytes) in &self.partials {
+                if self.downloads.iter().any(|d| &d.filename == file) {
+                    continue;
+                }
+                th::divider(ui);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(file).size(13.5).color(pal.text));
+                        ui.label(
+                            egui::RichText::new(format!("{repo} \u{00B7} paused at {:.2} GB", gb(*bytes)))
+                                .size(11.5)
+                                .color(pal.muted),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if th::secondary_button(ui, "Delete").on_hover_text("Delete the partial file").clicked() {
+                            drop_part = Some((repo.clone(), file.clone()));
+                        }
+                        if th::secondary_button(ui, "Resume").clicked() {
+                            retry = Some((repo.clone(), file.clone()));
+                        }
+                    });
+                });
+            }
+        });
+        if let Some(i) = cancel {
+            self.downloads[i].request_cancel();
+        }
+        if let Some(i) = dismiss {
+            self.downloads.remove(i);
+            self.refresh_partials();
+        }
+        if let Some((repo, file)) = retry {
+            self.hub_download(&repo, &file);
+        }
+        if let Some((repo, file)) = drop_part {
+            let dir = store::models_dir(&self.settings.models_dir);
+            let fin = hub::local_path(&dir, &repo, &file);
+            let part = fin.with_file_name(format!("{}.part", fin.file_name().and_then(|x| x.to_str()).unwrap_or("")));
+            let _ = std::fs::remove_file(part);
+            self.refresh_partials();
+        }
     }
 
     fn hub_view(&mut self, ui: &mut egui::Ui) {
@@ -1346,24 +1781,7 @@ impl LuxonApp {
             ui.label(egui::RichText::new(&self.hub_status).small().weak());
         }
 
-        // Active downloads.
-        if !self.downloads.is_empty() {
-            ui.add_space(6.0);
-            ui.separator();
-            ui.label(egui::RichText::new("Downloads").strong());
-            for d in &self.downloads {
-                let frac = d.fraction();
-                let total = d.total.load(std::sync::atomic::Ordering::Relaxed);
-                let got = d.received.load(std::sync::atomic::Ordering::Relaxed);
-                let gb = |b: u64| b as f64 / 1_073_741_824.0;
-                let text = if total > 0 {
-                    format!("{} ({:.2}/{:.2} GB)", d.filename, gb(got), gb(total))
-                } else {
-                    format!("{} ({:.2} GB)", d.filename, gb(got))
-                };
-                ui.add(egui::ProgressBar::new(frac).text(text));
-            }
-        }
+        self.downloads_panel(ui);
 
         ui.add_space(6.0);
         ui.separator();
@@ -1381,7 +1799,17 @@ impl LuxonApp {
                     });
                     ui.add_space(4.0);
                     let files = self.hub_files.clone();
+                    if let Some(mm) = hub::pick_mmproj(&files) {
+                        let gbm = mm.size as f64 / 1_073_741_824.0;
+                        ui.checkbox(
+                            &mut self.hub_with_mmproj,
+                            format!("Also get the vision projector ({}, {:.2} GB) so this model can read images", mm.filename, gbm),
+                        );
+                        ui.add_space(4.0);
+                    }
+                    let dir = store::models_dir(&self.settings.models_dir);
                     for f in &files {
+                        let have = hub::local_path(&dir, &id, &f.filename).exists();
                         ui.horizontal(|ui| {
                             let gb = f.size as f64 / 1_073_741_824.0;
                             let label = if f.size > 0 {
@@ -1393,8 +1821,16 @@ impl LuxonApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.small_button("Download").clicked() {
-                                        self.hub_download(&id, &f.filename);
+                                    let running = self
+                                        .downloads
+                                        .iter()
+                                        .any(|d| !d.is_done() && d.filename == f.filename);
+                                    if have {
+                                        ui.label(egui::RichText::new("\u{2714} downloaded").small().weak());
+                                    } else if running {
+                                        ui.label(egui::RichText::new("downloading...").small().weak());
+                                    } else if ui.small_button("Download").clicked() {
+                                        self.hub_download_with_vision(&id, &f.filename);
                                     }
                                 },
                             );
@@ -1476,6 +1912,13 @@ impl LuxonApp {
                             }
                         }
                         th::section_label(ui, "INTEGRATIONS");
+                        let n_on = self.extensions.iter().filter(|e| self.ext_enabled(e)).count();
+                        let ext_hint = if n_on > 0 { format!("{n_on} on") } else { String::new() };
+                        if nav_row(ui, Lead::Icon("\u{1F9E9}"), "Extensions", &ext_hint, None, tab == SettingsTab::Extensions)
+                            .clicked()
+                        {
+                            go = Some(SettingsTab::Extensions);
+                        }
                         if nav_row(ui, Lead::Icon("\u{1F50C}"), "MCP Servers", "", None, tab == SettingsTab::Tools)
                             .clicked()
                         {
@@ -1554,6 +1997,7 @@ impl LuxonApp {
                             SettingsTab::Tools => self.tab_tools(ui),
                             SettingsTab::Logs => self.tab_logs(ui),
                             SettingsTab::About => self.tab_about(ui),
+                            SettingsTab::Extensions => self.tab_extensions(ui),
                         });
                         ui.add_space(24.0);
                     });
@@ -1571,6 +2015,28 @@ impl LuxonApp {
                     ui.ctx().copy_text(root.clone());
                 }
             });
+        });
+        th::card(ui, |ui| {
+            th::card_header(ui, "Hugging Face", |_| {});
+            let mut changed = false;
+            th::card_item(
+                ui,
+                "Access token",
+                "Only needed for gated models (e.g. meta-llama, google). Make one at huggingface.co/settings/tokens.",
+                |ui| {
+                    changed = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.settings.hf_token)
+                                .password(true)
+                                .hint_text("hf_...")
+                                .desired_width(220.0),
+                        )
+                        .changed();
+                },
+            );
+            if changed {
+                store::save_settings(&self.settings);
+            }
         });
         th::card(ui, |ui| {
             th::card_header(ui, "Keyboard shortcuts", |_| {});
@@ -1599,6 +2065,233 @@ impl LuxonApp {
                 });
             }
         });
+    }
+
+    fn tab_extensions(&mut self, ui: &mut egui::Ui) {
+        let pal = th::ui_palette(ui);
+        page_title(
+            ui,
+            "Extensions",
+            "Add-ons that give models new tools or standing instructions. Turn each one on or off.",
+        );
+        let root = ext::extensions_dir();
+        let mut install = false;
+        let mut reload = false;
+        let mut toggles: Vec<(String, bool)> = Vec::new();
+        let mut remove: Option<String> = None;
+        let mut confirm: Option<Option<String>> = None;
+        ui.horizontal(|ui| {
+            if th::primary_button(ui, true, "Install from folder...").clicked() {
+                install = true;
+            }
+            if th::secondary_button(ui, "New prompt extension").clicked() {
+                self.ext_new_open = !self.ext_new_open;
+            }
+            if th::secondary_button(ui, "Open folder").clicked() {
+                let _ = std::fs::create_dir_all(&root);
+                let _ = std::process::Command::new("explorer").arg(&root).spawn();
+            }
+            if th::secondary_button(ui, "Reload").on_hover_text("Re-read the extensions folder").clicked() {
+                reload = true;
+            }
+        });
+        if let Some((ok, msg)) = self.ext_status.clone() {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(msg).size(12.5).color(if ok { pal.ok } else { pal.err }));
+        }
+        ui.add_space(6.0);
+
+        if self.ext_new_open {
+            let mut create = false;
+            th::card(ui, |ui| {
+                th::card_header(ui, "New prompt extension", |_| {});
+                ui.label(
+                    egui::RichText::new("Instructions added to every chat while it's on, e.g. a tone, a language, house rules.")
+                        .size(12.0)
+                        .color(pal.muted),
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.ext_new_name)
+                        .hint_text("Name, e.g. Hinglish mode")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.ext_new_text)
+                        .hint_text("Reply in casual Hinglish, short and friendly.")
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.horizontal(|ui| {
+                    let ok = !self.ext_new_name.trim().is_empty() && !self.ext_new_text.trim().is_empty();
+                    if th::primary_button(ui, ok, "Create").clicked() {
+                        create = true;
+                    }
+                    if th::secondary_button(ui, "Cancel").clicked() {
+                        self.ext_new_open = false;
+                    }
+                });
+            });
+            if create {
+                match ext::create_prompt_extension(&root, &self.ext_new_name, &self.ext_new_text) {
+                    Ok(m) => {
+                        self.ext_status = Some((true, format!("Created {}. It's on.", m.name)));
+                        self.ext_new_open = false;
+                        self.ext_new_name.clear();
+                        self.ext_new_text.clear();
+                        reload = true;
+                    }
+                    Err(e) => self.ext_status = Some((false, e)),
+                }
+            }
+        }
+
+        let exts = self.extensions.clone();
+        th::card(ui, |ui| {
+            th::card_header(ui, "Built-in", |_| {});
+            ui.label(
+                egui::RichText::new("Tools that run inside luxon. The model uses them when the \u{1F527} tools chip in the chat box is on.")
+                    .size(12.0)
+                    .color(pal.muted),
+            );
+            for (i, e) in exts.iter().filter(|e| e.builtin()).enumerate() {
+                if i > 0 {
+                    th::divider(ui);
+                }
+                let mut on = self.ext_enabled(e);
+                th::card_item(ui, &e.manifest.name, &e.manifest.description, |ui| {
+                    if th::toggle(ui, &mut on).changed() {
+                        toggles.push((e.id().to_owned(), on));
+                    }
+                });
+            }
+        });
+
+        let installed: Vec<&Extension> = exts.iter().filter(|e| !e.builtin()).collect();
+        th::card(ui, |ui| {
+            th::card_header(ui, "Installed", |_| {});
+            if installed.is_empty() {
+                ui.label(
+                    egui::RichText::new("None yet. Install a folder with an extension.json, or make a prompt extension above.")
+                        .size(12.5)
+                        .color(pal.muted),
+                );
+            }
+            for (i, e) in installed.iter().enumerate() {
+                if i > 0 {
+                    th::divider(ui);
+                }
+                let m = &e.manifest;
+                let kind = match m.kind.as_str() {
+                    "mcp" => "Tools (MCP)",
+                    _ => "Instructions",
+                };
+                let mut desc = format!("v{} \u{00B7} {kind}", m.version);
+                if !m.author.is_empty() {
+                    desc.push_str(&format!(" \u{00B7} by {}", m.author));
+                }
+                if !m.description.is_empty() {
+                    desc.push_str(&format!("\n{}", m.description));
+                }
+                if m.kind == "mcp" {
+                    if let Some(st) = self.mcp_status.get(&e.server_name()) {
+                        desc.push_str(&format!("\n{st}"));
+                    }
+                }
+                let mut on = self.ext_enabled(e);
+                let asking = self.ext_confirm_remove.as_deref() == Some(e.id());
+                th::card_item(ui, &m.name, &desc, |ui| {
+                    if asking {
+                        if th::danger_button(ui, "Remove").clicked() {
+                            remove = Some(e.id().to_owned());
+                        }
+                        if th::secondary_button(ui, "Keep").clicked() {
+                            confirm = Some(None);
+                        }
+                    } else {
+                        if th::toggle(ui, &mut on).changed() {
+                            toggles.push((e.id().to_owned(), on));
+                        }
+                        if ghost_button(ui, "Remove", pal.muted).clicked() {
+                            confirm = Some(Some(e.id().to_owned()));
+                        }
+                    }
+                });
+            }
+        });
+
+        if !self.ext_errors.is_empty() {
+            th::card(ui, |ui| {
+                th::card_header(ui, "Couldn't load", |_| {});
+                for (folder, err) in &self.ext_errors {
+                    ui.label(egui::RichText::new(format!("{folder}: {err}")).size(12.5).color(pal.err));
+                }
+            });
+        }
+
+        th::card(ui, |ui| {
+            th::card_header(ui, "Make your own", |_| {});
+            ui.label(
+                egui::RichText::new(
+                    "An extension is a folder with an extension.json. \"prompt\" adds instructions; \"mcp\" runs a program \
+                     (Python, Node, Go, an .exe...) that speaks MCP over stdio, and its tools go to the model.",
+                )
+                .size(12.5)
+                .color(pal.muted),
+            );
+            ui.add_space(4.0);
+            let sample = "{\n  \"id\": \"my-tools\",\n  \"name\": \"My tools\",\n  \"version\": \"1.0.0\",\n  \"kind\": \"mcp\",\n  \"command\": \"python\",\n  \"args\": [\"server.py\"],\n  \"instructions\": \"optional\"\n}";
+            egui::Frame::new()
+                .fill(pal.raised)
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(egui::RichText::new(sample).monospace().size(12.0).color(pal.text));
+                });
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(format!("Folder: {}", root.display())).size(11.5).color(pal.muted));
+        });
+
+        for (id, on) in toggles {
+            self.set_ext_enabled(&id, on);
+        }
+        if let Some(c) = confirm {
+            self.ext_confirm_remove = c;
+        }
+        if let Some(id) = remove {
+            if let Some(e) = self.extensions.iter().find(|e| e.id() == id).cloned() {
+                if e.mcp_config().is_some() {
+                    self.mcp.disconnect(&e.server_name());
+                    self.mcp_status.remove(&e.server_name());
+                }
+                match ext::remove(&e) {
+                    Ok(()) => {
+                        self.settings.extensions.remove(&id);
+                        store::save_settings(&self.settings);
+                        self.ext_status = Some((true, format!("Removed {}", e.manifest.name)));
+                    }
+                    Err(err) => self.ext_status = Some((false, err)),
+                }
+            }
+            self.ext_confirm_remove = None;
+            reload = true;
+        }
+        if install {
+            if let Some(dir) = rfd::FileDialog::new()
+                .set_title("Pick an extension folder (it has an extension.json)")
+                .pick_folder()
+            {
+                match ext::install_from(&dir, &root) {
+                    Ok(m) => self.ext_status = Some((true, format!("Installed {} v{}", m.name, m.version))),
+                    Err(e) => self.ext_status = Some((false, e)),
+                }
+                reload = true;
+            }
+        }
+        if reload {
+            self.reload_extensions();
+        }
     }
 
     fn tab_appearance(&mut self, ui: &mut egui::Ui) {
@@ -3101,10 +3794,81 @@ fn local_label(path: &str) -> String {
     p.parent()
         .and_then(|par| par.file_name())
         .and_then(|x| x.to_str())
-        .filter(|s| *s != "models")
+        // Same rule as store::scan_models: Jan layout = folder is the model,
+        // Hub "owner__repo" folders hold several quants, so use the file name.
+        .filter(|s| *s != "models" && !s.contains("__"))
         .map(|s| s.to_string())
         .or_else(|| p.file_stem().and_then(|x| x.to_str()).map(|s| s.to_string()))
         .unwrap_or_else(|| path.to_string())
+}
+
+/// `file://` URI egui_extras can read. On Windows it must be `file:///C:/...`:
+/// `file://C:\\...` is treated as a UNC host and the thumbnail fails to load.
+fn file_uri(path: &str) -> String {
+    let p = if cfg!(windows) { path.replace('\\', "/") } else { path.to_string() };
+    if p.starts_with('/') {
+        format!("file://{p}")
+    } else {
+        format!("file:///{p}")
+    }
+}
+
+/// Image thumbnails + file chips. Returns the index whose \u{00D7} was clicked.
+fn attachment_view(ui: &mut egui::Ui, atts: &[Attachment], thumb: f32, removable: bool) -> Option<usize> {
+    let p = th::ui_palette(ui);
+    let mut remove = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        for (i, a) in atts.iter().enumerate() {
+            match a.kind {
+                AttachKind::Image => {
+                    let r = ui.add(
+                        // fit_to_exact_size (aspect kept): the default fit scales to the
+                        // row height of a horizontal layout, which made thumbs ~20 px.
+                        egui::Image::new(file_uri(&a.path))
+                            .fit_to_exact_size(egui::vec2(thumb, thumb))
+                            .corner_radius(8.0)
+                            .sense(egui::Sense::click()),
+                    );
+                    ui.painter().rect_stroke(
+                        r.rect,
+                        8.0,
+                        egui::Stroke::new(1.0, p.border),
+                        egui::StrokeKind::Inside,
+                    );
+                    let r = r.on_hover_text(&a.name);
+                    if removable && r.clicked() {
+                        remove = Some(i);
+                    }
+                }
+                AttachKind::File => {
+                    egui::Frame::new()
+                        .fill(p.raised)
+                        .stroke(egui::Stroke::new(1.0, p.border))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("\u{1F4C4}").size(14.0));
+                                ui.vertical(|ui| {
+                                    ui.label(egui::RichText::new(truncate(&a.name, 28)).size(12.5).color(p.text));
+                                    let words = a.text.split_whitespace().count();
+                                    ui.label(
+                                        egui::RichText::new(format!("{} \u{00B7} {words} words", crate::attach::human_size(a.bytes)))
+                                            .size(11.0)
+                                            .color(p.muted),
+                                    );
+                                });
+                            });
+                        });
+                }
+            }
+            if removable && ghost_button(ui, "\u{00D7}", p.muted).on_hover_text("Remove").clicked() {
+                remove = Some(i);
+            }
+        }
+    });
+    remove
 }
 
 /// A small, frameless, muted text button for inline message actions.

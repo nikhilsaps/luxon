@@ -175,7 +175,7 @@ impl EngineConfig {
         if self.provider == "local" {
             match self.local_engine {
                 LocalEngine::LlamaCpp => {
-                    return Box::new(llamacpp::LlamaEngine::new(
+                    let eng = llamacpp::LlamaEngine::new(
                         llama,
                         self.llama_bin.clone(),
                         self.model.clone(),
@@ -184,7 +184,11 @@ impl EngineConfig {
                         self.ctx_size,
                         self.threads,
                         self.log_dir.clone(),
-                    ));
+                    );
+                    return match (&self.tool_exec, self.tools.is_empty()) {
+                        (Some(exec), false) => Box::new(eng.with_tools(self.tools.clone(), exec.clone())),
+                        _ => Box::new(eng),
+                    };
                 }
                 LocalEngine::MistralRs => {
                     #[cfg(feature = "mistralrs")]

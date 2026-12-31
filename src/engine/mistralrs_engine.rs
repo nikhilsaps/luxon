@@ -72,7 +72,7 @@ impl Engine for MistralRsEngine {
         let path = self.model_path.clone();
         let system = system.to_string();
         let msgs: Vec<(Role, String)> =
-            history.iter().map(|m| (m.role, m.text.clone())).collect();
+            history.iter().map(|m| (m.role, m.content_text())).collect();
         let params = params.clone();
 
         std::thread::spawn(move || {

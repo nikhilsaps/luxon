@@ -25,10 +25,27 @@ impl AnthropicHttp {
 /// consecutive same-role turns merge (the API wants strict alternation).
 pub fn build_body(model: &str, system: &str, history: &[Message], params: &Parameters) -> Value {
     let mut sys = system.trim().to_owned();
-    let mut msgs: Vec<(String, String)> = Vec::new();
+    // (role, text, image blocks); consecutive same-role turns are merged.
+    let mut msgs: Vec<(String, String, Vec<Value>)> = Vec::new();
     for m in history {
-        let text = m.text.trim();
-        if text.is_empty() {
+        let content = m.content_text();
+        let text = content.trim();
+        let images: Vec<Value> = if m.role == Role::User {
+            m.images()
+                .into_iter()
+                .filter_map(|a| {
+                    let data = crate::attach::image_b64(a)?;
+                    let mt = if a.mime.is_empty() { "image/jpeg" } else { a.mime.as_str() };
+                    Some(json!({
+                        "type": "image",
+                        "source": { "type": "base64", "media_type": mt, "data": data }
+                    }))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if text.is_empty() && images.is_empty() {
             continue;
         }
         let role = match m.role {
@@ -43,20 +60,35 @@ pub fn build_body(model: &str, system: &str, history: &[Message], params: &Param
             }
         };
         match msgs.last_mut() {
-            Some((r, t)) if r == role => {
-                t.push_str("\n\n");
-                t.push_str(text);
+            Some((r, t, imgs)) if r == role => {
+                if !text.is_empty() {
+                    if !t.is_empty() {
+                        t.push_str("\n\n");
+                    }
+                    t.push_str(text);
+                }
+                imgs.extend(images);
             }
-            _ => msgs.push((role.to_owned(), text.to_owned())),
+            _ => msgs.push((role.to_owned(), text.to_owned(), images)),
         }
     }
     // The first turn must be from the user.
-    while msgs.first().map(|(r, _)| r == "assistant").unwrap_or(false) {
+    while msgs.first().map(|(r, _, _)| r == "assistant").unwrap_or(false) {
         msgs.remove(0);
     }
     let messages: Vec<Value> = msgs
         .into_iter()
-        .map(|(r, t)| json!({ "role": r, "content": t }))
+        .map(|(r, t, imgs)| {
+            if imgs.is_empty() {
+                json!({ "role": r, "content": t })
+            } else {
+                let mut blocks = imgs;
+                if !t.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": t }));
+                }
+                json!({ "role": r, "content": blocks })
+            }
+        })
         .collect();
     let mut body = json!({
         "model": model,

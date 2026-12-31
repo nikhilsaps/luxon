@@ -22,7 +22,8 @@ pub fn load_settings() -> Settings {
     let p = data_root().join("settings.json");
     fs::read_to_string(&p)
         .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+        // Notepad / PowerShell 5 like to add a UTF-8 BOM; serde rejects it.
+        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
         .unwrap_or_default()
 }
 
@@ -200,6 +201,25 @@ pub struct LocalModel {
     /// Absolute path to the .gguf file.
     pub path: String,
     pub size_bytes: u64,
+    /// A vision projector (mmproj*.gguf) sits next to it: can read images.
+    pub vision: bool,
+}
+
+/// The vision projector for a model: an `*mmproj*.gguf` in the same folder.
+/// llama-server needs it (`--mmproj`) to accept images.
+pub fn find_mmproj(model_path: &str) -> Option<PathBuf> {
+    let dir = Path::new(model_path).parent()?;
+    let mut found: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let n = p.file_name().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+            n.contains("mmproj") && n.ends_with(".gguf")
+        })
+        .collect();
+    found.sort();
+    found.into_iter().next()
 }
 
 pub fn runtime_dir() -> PathBuf {
@@ -258,18 +278,22 @@ fn collect_gguf(dir: &Path, out: &mut Vec<LocalModel>, depth: u32) {
                 continue;
             }
             let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+            // Jan layout = one model per folder (folder name is the model);
+            // Hub downloads land in "owner__repo" folders with several quants,
+            // so those use the file name.
             let name = p
                 .parent()
                 .and_then(|par| par.file_name())
                 .and_then(|x| x.to_str())
                 .map(|s| s.to_string())
-                .filter(|s| s != "models")
+                .filter(|s| s != "models" && !s.contains("__"))
                 .or_else(|| p.file_stem().and_then(|x| x.to_str()).map(|s| s.to_string()))
                 .unwrap_or_else(|| fname.to_string());
             out.push(LocalModel {
                 name,
                 path: p.to_string_lossy().to_string(),
                 size_bytes: size,
+                vision: find_mmproj(&p.to_string_lossy()).is_some(),
             });
         }
     }

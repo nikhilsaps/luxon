@@ -64,7 +64,20 @@ pub fn build_messages(system: &str, history: &[Message]) -> Vec<Value> {
             Role::Assistant => "assistant",
             Role::System => "system",
         };
-        msgs.push(json!({ "role": role, "content": m.text }));
+        let text = m.content_text();
+        let images = if m.role == Role::User { m.images() } else { Vec::new() };
+        if images.is_empty() {
+            msgs.push(json!({ "role": role, "content": text }));
+        } else {
+            // OpenAI vision shape; llama-server (with --mmproj) takes the same.
+            let mut parts = vec![json!({ "type": "text", "text": text })];
+            for a in images {
+                if let Some(url) = crate::attach::data_url(a) {
+                    parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+                }
+            }
+            msgs.push(json!({ "role": role, "content": parts }));
+        }
     }
     msgs
 }
@@ -101,9 +114,12 @@ pub fn stream_chat_keys(url: &str, keys: &[String], body: &Value, tx: &Sender<Ge
     };
 
     let reader = BufReader::new(resp.into_body().into_reader());
-    let start = std::time::Instant::now();
+    // Speed is measured from the first token (like Jan), so model load and
+    // prompt / image encoding don't drag the number down.
+    let mut first_tok: Option<std::time::Instant> = None;
     let mut count: u32 = 0;
     let mut usage_tokens: Option<u32> = None;
+    let mut server_tps: Option<f32> = None;
 
     for line in reader.lines() {
         let line = match line {
@@ -128,6 +144,7 @@ pub fn stream_chat_keys(url: &str, keys: &[String], body: &Value, tx: &Sender<Ge
         if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
             if !c.is_empty() {
                 count += 1;
+                first_tok.get_or_insert_with(std::time::Instant::now);
                 if tx.send(GenEvent::Token(c.to_string())).is_err() {
                     return;
                 }
@@ -136,14 +153,18 @@ pub fn stream_chat_keys(url: &str, keys: &[String], body: &Value, tx: &Sender<Ge
         if let Some(ct) = v["usage"]["completion_tokens"].as_u64() {
             usage_tokens = Some(ct as u32);
         }
+        // llama-server reports its own decode speed.
+        if let Some(t) = v["timings"]["predicted_per_second"].as_f64() {
+            server_tps = Some(t as f32);
+        }
     }
 
-    let secs = start.elapsed().as_secs_f32().max(0.001);
     let tokens = usage_tokens.unwrap_or(count);
-    let _ = tx.send(GenEvent::Done {
-        tokens,
-        tok_per_sec: tokens as f32 / secs,
+    let tok_per_sec = server_tps.unwrap_or_else(|| match first_tok {
+        Some(t0) => tokens.saturating_sub(1) as f32 / t0.elapsed().as_secs_f32().max(0.001),
+        None => 0.0,
     });
+    let _ = tx.send(GenEvent::Done { tokens, tok_per_sec });
 }
 
 impl Engine for OpenAiHttp {
@@ -217,6 +238,7 @@ pub fn stream_chat_tools(
         // accumulate streamed tool-call fragments by index
         let mut calls: Vec<(String, String, String)> = Vec::new(); // (id, name, args)
         let mut finish = String::new();
+        let mut server_tps: Option<f32> = None;
 
         for line in reader.lines() {
             let line = match line {
@@ -271,6 +293,9 @@ pub fn stream_chat_tools(
             if let Some(fr) = choice["finish_reason"].as_str() {
                 finish = fr.to_string();
             }
+            if let Some(t) = v["timings"]["predicted_per_second"].as_f64() {
+                server_tps = Some(t as f32);
+            }
         }
 
         // No tool calls -> this was the final answer.
@@ -278,7 +303,7 @@ pub fn stream_chat_tools(
             let secs = start.elapsed().as_secs_f32().max(0.001);
             let _ = tx.send(GenEvent::Done {
                 tokens: total_tokens,
-                tok_per_sec: total_tokens as f32 / secs,
+                tok_per_sec: server_tps.unwrap_or(total_tokens as f32 / secs),
             });
             return;
         }

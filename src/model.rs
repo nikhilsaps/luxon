@@ -52,9 +52,56 @@ pub struct Message {
     pub tokens: Option<u32>,
     #[serde(default)]
     pub tokens_per_sec: Option<f32>,
+    /// Images / files attached to this (user) message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum AttachKind {
+    /// Sent to vision models as an image part.
+    Image,
+    /// Text pulled out of the file, inlined into the prompt.
+    File,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Attachment {
+    pub kind: AttachKind,
+    /// File name shown on the chip.
+    pub name: String,
+    /// Images: luxon's downscaled JPEG copy. Files: the original path.
+    pub path: String,
+    #[serde(default)]
+    pub mime: String,
+    /// Files only: extracted text (capped).
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub bytes: u64,
 }
 
 impl Message {
+    /// What the model reads: typed text plus attached files inlined.
+    pub fn content_text(&self) -> String {
+        let mut s = self.text.clone();
+        for a in &self.attachments {
+            if a.kind == AttachKind::File && !a.text.is_empty() {
+                if !s.is_empty() {
+                    s.push_str("\n\n");
+                }
+                s.push_str(&format!("[Attached file: {}]\n```\n{}\n```", a.name, a.text));
+            }
+        }
+        s
+    }
+
+    /// Image attachments, in order.
+    pub fn images(&self) -> Vec<&Attachment> {
+        self.attachments.iter().filter(|a| a.kind == AttachKind::Image).collect()
+    }
+
     pub fn new(role: Role, text: impl Into<String>) -> Self {
         Self {
             id: uuid::Uuid::new_v4().simple().to_string(),
@@ -63,6 +110,7 @@ impl Message {
             created_at: now_ms(),
             tokens: None,
             tokens_per_sec: None,
+            attachments: Vec::new(),
         }
     }
 }
@@ -187,6 +235,12 @@ pub struct Settings {
     /// Per-model engine overrides, keyed by model path. Absent = use default.
     #[serde(default)]
     pub model_engines: BTreeMap<String, LocalEngine>,
+    /// HuggingFace access token (gated repos), like Jan's General > HF token.
+    #[serde(default)]
+    pub hf_token: String,
+    /// Extension id -> enabled. Missing = the extension's default.
+    #[serde(default)]
+    pub extensions: BTreeMap<String, bool>,
 }
 
 pub fn default_font_scale() -> f32 {
@@ -210,6 +264,8 @@ impl Default for Settings {
             embed_model: String::new(),
             default_local_engine: LocalEngine::default(),
             model_engines: BTreeMap::new(),
+            hf_token: String::new(),
+            extensions: BTreeMap::new(),
         }
     }
 }

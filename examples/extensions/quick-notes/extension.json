@@ -1,0 +1,11 @@
+{
+  "id": "quick-notes",
+  "name": "Quick notes",
+  "version": "1.0.0",
+  "description": "Example tool extension: the model can save and read short notes (stored in notes.txt next to the script).",
+  "author": "luxon example",
+  "kind": "mcp",
+  "command": "python",
+  "args": ["server.py"],
+  "instructions": "You can save notes for the user with the save_note tool and read them back with list_notes."
+}

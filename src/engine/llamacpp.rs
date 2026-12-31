@@ -4,7 +4,7 @@
 //! mirrors Jan, whose engine is also llama.cpp, but without any C++ build: we
 //! just manage a prebuilt binary as a child process.
 
-use super::openai_http::{build_body, build_messages, stream_chat};
+use super::openai_http::{build_body, build_messages, stream_chat, stream_chat_tools};
 use super::{Engine, GenEvent, Generation};
 use crate::model::{Message, Parameters};
 use std::path::{Path, PathBuf};
@@ -97,6 +97,10 @@ impl LlamaManager {
         if threads > 0 {
             cmd.arg("-t").arg(threads.to_string());
         }
+        // Vision: load the projector that sits next to the model.
+        if let Some(mm) = crate::store::find_mmproj(model_path) {
+            cmd.arg("--mmproj").arg(mm);
+        }
         cmd.stdout(std::process::Stdio::from(log))
             .stderr(std::process::Stdio::from(log_err));
         no_window(&mut cmd);
@@ -179,9 +183,20 @@ pub struct LlamaEngine {
     ctx: u32,
     threads: i32,
     log_dir: PathBuf,
+    /// OpenAI tool defs + executor (MCP, RAG, extensions). Empty = plain chat.
+    tools: Vec<serde_json::Value>,
+    tool_exec: Option<Arc<dyn crate::mcp::ToolExec>>,
 }
 
 impl LlamaEngine {
+    /// Let the local model call tools (llama-server --jinja speaks the
+    /// OpenAI tool-call format).
+    pub fn with_tools(mut self, tools: Vec<serde_json::Value>, exec: Arc<dyn crate::mcp::ToolExec>) -> Self {
+        self.tools = tools;
+        self.tool_exec = Some(exec);
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         manager: Arc<Mutex<LlamaManager>>,
@@ -202,6 +217,8 @@ impl LlamaEngine {
             ctx,
             threads,
             log_dir,
+            tools: Vec::new(),
+            tool_exec: None,
         }
     }
 }
@@ -219,7 +236,11 @@ impl Engine for LlamaEngine {
         let (ngl, ctx, threads) = (self.ngl, self.ctx, self.threads);
         let log_dir = self.log_dir.clone();
         let model_label = self.label.clone();
-        let body = build_body(&model_label, build_messages(system, history), params);
+        let messages = build_messages(system, history);
+        let params = params.clone();
+        let tools = self.tools.clone();
+        let exec = self.tool_exec.clone().filter(|_| !tools.is_empty());
+        let body = build_body(&model_label, messages.clone(), &params);
 
         std::thread::spawn(move || {
             let _ = tx.send(GenEvent::Status("loading model into llama.cpp...".into()));
@@ -240,9 +261,102 @@ impl Engine for LlamaEngine {
                 }
             };
             let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-            stream_chat(&url, "", &body, &tx);
+            match exec {
+                Some(exec) => stream_chat_tools(&url, &[], &model_label, messages, &params, &tools, &exec, &tx),
+                None => stream_chat(&url, "", &body, &tx),
+            }
         });
 
         Generation { rx }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{Engine, GenEvent};
+    use crate::model::{Message, Parameters, Role};
+
+    /// Real vision run through luxon's own path: attach::load -> Message ->
+    /// LlamaEngine (spawns llama-server with --mmproj) -> streamed reply.
+    /// LX_BIN=llama-server.exe LX_MODEL=model.gguf LX_IMAGE=pic.png
+    #[test]
+    #[ignore]
+    fn vision_real() {
+        let bin = std::env::var("LX_BIN").expect("LX_BIN");
+        let model = std::env::var("LX_MODEL").expect("LX_MODEL");
+        let img = std::env::var("LX_IMAGE").expect("LX_IMAGE");
+        assert!(crate::store::find_mmproj(&model).is_some(), "mmproj next to model");
+        let a = crate::attach::load(Path::new(&img)).expect("load image");
+        let mut m = Message::new(Role::User, "What is in this image? Name the shape, its color, and any text. One short paragraph.");
+        m.attachments.push(a);
+        let log_dir = std::env::temp_dir().join("luxon-vision-test");
+        let eng = LlamaEngine::new(LlamaManager::shared(), PathBuf::from(bin), model, "gemma".into(), -1, 8192, -1, log_dir.clone());
+        let mut p = Parameters::default();
+        p.max_tokens = 200;
+        let gen = eng.start("You are a helpful assistant.", &[m], &p);
+        let mut out = String::new();
+        loop {
+            match gen.rx.recv_timeout(Duration::from_secs(240)) {
+                Ok(GenEvent::Token(t)) => out.push_str(&t),
+                Ok(GenEvent::Status(s)) => eprintln!("status: {s}"),
+                Ok(GenEvent::Done { tokens, tok_per_sec }) => {
+                    eprintln!("DONE {tokens} tokens @ {tok_per_sec:.1} tok/s");
+                    break;
+                }
+                Ok(GenEvent::Error(e)) => panic!("engine error: {e}"),
+                Err(e) => panic!("timeout/disconnect: {e}"),
+            }
+        }
+        eprintln!("REPLY: {}", out.replace('\n', " | "));
+        let log = std::fs::read_to_string(log_dir.join("llama-server.log")).unwrap_or_default();
+        let mm_line = log.lines().find(|l| l.to_lowercase().contains("mmproj") || l.contains("clip_")).unwrap_or("");
+        eprintln!("LOG: {mm_line}");
+        assert!(!out.trim().is_empty());
+    }
+
+    /// Local model + built-in Calculator extension through the tool loop.
+    /// LX_BIN, LX_MODEL (tool-capable, e.g. Jan-v3.5-4B).
+    #[test]
+    #[ignore]
+    fn tools_real() {
+        use crate::extensions as ext;
+        let bin = std::env::var("LX_BIN").expect("LX_BIN");
+        let model = std::env::var("LX_MODEL").expect("LX_MODEL");
+        let enabled: std::collections::BTreeSet<String> = ["calculator".to_string()].into_iter().collect();
+        let tools = ext::builtin_tool_defs(&enabled);
+        struct Log(ext::ExtRouter);
+        impl crate::mcp::ToolExec for Log {
+            fn call(&self, name: &str, args: serde_json::Value) -> Result<crate::mcp::ToolResult, String> {
+                let r = self.0.call(name, args.clone());
+                eprintln!("TOOL {name} {args} -> {:?}", r.as_ref().map(|x| x.text.clone()));
+                r
+            }
+        }
+        let exec: Arc<dyn crate::mcp::ToolExec> = Arc::new(Log(ext::ExtRouter { enabled, inner: None }));
+        let log_dir = std::env::temp_dir().join("luxon-tools-test");
+        let eng = LlamaEngine::new(LlamaManager::shared(), PathBuf::from(bin), model, "local".into(), -1, 8192, -1, log_dir)
+            .with_tools(tools, exec);
+        let m = Message::new(Role::User, "Use the calculator tool to compute 48613 * 7919 - 12345, then tell me the result the tool gave.");
+        let mut p = Parameters::default();
+        p.max_tokens = 400;
+        p.temperature = 0.0;
+        let gen = eng.start("You are a helpful assistant. Use tools when asked.", &[m], &p);
+        let mut out = String::new();
+        loop {
+            match gen.rx.recv_timeout(Duration::from_secs(240)) {
+                Ok(GenEvent::Token(t)) => out.push_str(&t),
+                Ok(GenEvent::Status(s)) => eprintln!("status: {s}"),
+                Ok(GenEvent::Done { tokens, tok_per_sec }) => {
+                    eprintln!("DONE {tokens} tokens @ {tok_per_sec:.1} tok/s");
+                    break;
+                }
+                Ok(GenEvent::Error(e)) => panic!("engine error: {e}"),
+                Err(e) => panic!("timeout/disconnect: {e}"),
+            }
+        }
+        eprintln!("REPLY: {}", out.replace('\n', " | "));
+        let want = (48613i64 * 7919 - 12345).to_string();
+        assert!(out.replace(',', "").contains(&want), "expected {want}");
     }
 }
