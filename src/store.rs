@@ -136,3 +136,85 @@ pub fn save_providers(list: &[Provider]) {
         let _ = fs::write(root.join("providers.json"), j);
     }
 }
+
+// ---- local models + runtime paths ----
+
+use std::path::Path;
+
+/// A discovered local GGUF model.
+#[derive(Clone)]
+pub struct LocalModel {
+    /// Display name (folder or file stem).
+    pub name: String,
+    /// Absolute path to the .gguf file.
+    pub path: String,
+    pub size_bytes: u64,
+}
+
+pub fn runtime_dir() -> PathBuf {
+    data_root().join("runtime")
+}
+
+pub fn log_dir() -> PathBuf {
+    data_root().join("logs")
+}
+
+/// Resolve the llama-server binary path (explicit setting or managed copy).
+pub fn llama_bin(explicit: &str) -> PathBuf {
+    if !explicit.trim().is_empty() {
+        return PathBuf::from(explicit);
+    }
+    let exe = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
+    runtime_dir().join(exe)
+}
+
+/// Resolve the models folder (explicit setting or data/models).
+pub fn models_dir(explicit: &str) -> PathBuf {
+    if !explicit.trim().is_empty() {
+        return PathBuf::from(explicit);
+    }
+    data_root().join("models")
+}
+
+/// Scan a folder (recursively, one level of subfolders) for GGUF models.
+pub fn scan_models(dir: &Path) -> Vec<LocalModel> {
+    let mut out = Vec::new();
+    collect_gguf(dir, &mut out, 0);
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+fn collect_gguf(dir: &Path, out: &mut Vec<LocalModel>, depth: u32) {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if depth < 3 {
+                collect_gguf(&p, out, depth + 1);
+            }
+        } else if p.extension().and_then(|x| x.to_str()) == Some("gguf") {
+            // Skip obvious projector/mmproj shards for the picker.
+            let fname = p.file_name().and_then(|x| x.to_str()).unwrap_or("");
+            if fname.contains("mmproj") {
+                continue;
+            }
+            let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+            let name = p
+                .parent()
+                .and_then(|par| par.file_name())
+                .and_then(|x| x.to_str())
+                .map(|s| s.to_string())
+                .filter(|s| s != "models")
+                .or_else(|| p.file_stem().and_then(|x| x.to_str()).map(|s| s.to_string()))
+                .unwrap_or_else(|| fname.to_string());
+            out.push(LocalModel {
+                name,
+                path: p.to_string_lossy().to_string(),
+                size_bytes: size,
+            });
+        }
+    }
+}

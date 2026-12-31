@@ -5,11 +5,14 @@
 
 use eframe::egui;
 
+use std::sync::{Arc, Mutex};
+
+use crate::engine::llamacpp::{LlamaEngine, LlamaManager};
 use crate::engine::openai_http::OpenAiHttp;
 use crate::engine::{Engine, GenEvent, Generation, MockEngine};
 use crate::model::{Assistant, Message, Role, Settings, ThemeMode, Thread};
 use crate::providers::Provider;
-use crate::store;
+use crate::store::{self, LocalModel};
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum View {
@@ -21,6 +24,7 @@ enum View {
 enum SettingsTab {
     General,
     Providers,
+    Models,
     Parameters,
     Assistant,
     Engine,
@@ -40,6 +44,12 @@ pub struct LuxonApp {
     theme_applied: bool,
     /// An in-flight generation; its tokens stream into the last message.
     generating: Option<Generation>,
+    /// Transient status for the pending bubble (e.g. "loading model...").
+    gen_status: Option<String>,
+    /// Managed llama.cpp subprocess (shared with LlamaEngine).
+    llama: Arc<Mutex<LlamaManager>>,
+    /// Discovered local GGUF models.
+    local_models: Vec<LocalModel>,
 }
 
 impl LuxonApp {
@@ -53,6 +63,8 @@ impl LuxonApp {
             .as_ref()
             .map(|id| store::load_messages(id))
             .unwrap_or_default();
+        let local_models =
+            store::scan_models(&store::models_dir(&settings.models_dir));
         Self {
             settings,
             assistant,
@@ -65,7 +77,15 @@ impl LuxonApp {
             tab: SettingsTab::General,
             theme_applied: false,
             generating: None,
+            gen_status: None,
+            llama: LlamaManager::shared(),
+            local_models,
         }
+    }
+
+    fn refresh_local_models(&mut self) {
+        self.local_models =
+            store::scan_models(&store::models_dir(&self.settings.models_dir));
     }
 
     fn apply_theme(&self, ctx: &egui::Context) {
@@ -80,29 +100,48 @@ impl LuxonApp {
     /// engine when nothing usable is selected.
     fn current_engine(&self) -> Box<dyn Engine> {
         let pid = &self.settings.selected_provider;
-        if !pid.is_empty() && !self.settings.selected_model.is_empty() {
-            if let Some(p) = self.providers.iter().find(|p| &p.id == pid) {
-                if p.active && !p.api_key.is_empty() {
-                    return Box::new(OpenAiHttp::new(
-                        p.base_url.clone(),
-                        p.api_key.clone(),
-                        self.settings.selected_model.clone(),
-                        format!("{}:{}", p.id, self.settings.selected_model),
-                    ));
-                }
+        if pid.is_empty() || self.settings.selected_model.is_empty() {
+            return Box::new(MockEngine::new());
+        }
+        // Local GGUF via managed llama.cpp subprocess.
+        if pid == "local" {
+            let bin = store::llama_bin(&self.settings.llama_bin);
+            let model_path = self.settings.selected_model.clone();
+            let label = local_label(&model_path);
+            return Box::new(LlamaEngine::new(
+                self.llama.clone(),
+                bin,
+                model_path,
+                label,
+                self.settings.gpu_layers,
+                self.settings.ctx_size,
+                self.settings.threads,
+                store::log_dir(),
+            ));
+        }
+        // Remote OpenAI-compatible provider.
+        if let Some(p) = self.providers.iter().find(|p| &p.id == pid) {
+            if p.active && !p.api_key.is_empty() {
+                return Box::new(OpenAiHttp::new(
+                    p.base_url.clone(),
+                    p.api_key.clone(),
+                    self.settings.selected_model.clone(),
+                    format!("{}:{}", p.id, self.settings.selected_model),
+                ));
             }
         }
         Box::new(MockEngine::new())
     }
 
     fn engine_label(&self) -> String {
-        if self.settings.selected_provider.is_empty() || self.settings.selected_model.is_empty() {
+        let pid = &self.settings.selected_provider;
+        if pid.is_empty() || self.settings.selected_model.is_empty() {
             return "mock".to_owned();
         }
-        format!(
-            "{}:{}",
-            self.settings.selected_provider, self.settings.selected_model
-        )
+        if pid == "local" {
+            return format!("local:{}", local_label(&self.settings.selected_model));
+        }
+        format!("{}:{}", pid, self.settings.selected_model)
     }
 
     fn select_thread(&mut self, id: &str) {
@@ -177,6 +216,7 @@ impl LuxonApp {
         let engine = self.current_engine();
         let gen = engine.start(&system, &history, &self.assistant.parameters);
         self.generating = Some(gen);
+        self.gen_status = Some("starting...".to_owned());
     }
 
     /// Drain streamed tokens into the last (assistant) message.
@@ -188,7 +228,11 @@ impl LuxonApp {
         if let Some(gen) = &self.generating {
             loop {
                 match gen.rx.try_recv() {
+                    Ok(GenEvent::Status(st)) => {
+                        self.gen_status = Some(st);
+                    }
                     Ok(GenEvent::Token(t)) => {
+                        self.gen_status = None;
                         if let Some(last) = self.messages.last_mut() {
                             last.text.push_str(&t);
                         }
@@ -230,6 +274,7 @@ impl LuxonApp {
 
         if finished {
             self.generating = None;
+            self.gen_status = None;
             self.persist_active();
         } else if self.generating.is_some() {
             // keep the UI animating while tokens arrive
@@ -277,6 +322,16 @@ impl LuxonApp {
                     store::save_settings(&self.settings);
                 }
                 let mut pick: Option<(String, String)> = None;
+                // Local GGUF models (managed llama.cpp).
+                if !self.local_models.is_empty() {
+                    ui.separator();
+                    ui.label(egui::RichText::new("Local (llama.cpp)").strong().weak());
+                    for lm in &self.local_models {
+                        if ui.selectable_label(false, format!("local:{}", lm.name)).clicked() {
+                            pick = Some(("local".to_owned(), lm.path.clone()));
+                        }
+                    }
+                }
                 for p in &self.providers {
                     if !p.active {
                         continue;
@@ -393,12 +448,15 @@ impl LuxonApp {
                         };
                         ui.horizontal_wrapped(|ui| {
                             ui.colored_label(color, format!("{who}:"));
-                            let text = if m.text.is_empty() && busy {
-                                "..."
+                            if m.text.is_empty() && busy {
+                                let st = self
+                                    .gen_status
+                                    .clone()
+                                    .unwrap_or_else(|| "...".to_owned());
+                                ui.label(egui::RichText::new(st).italics().weak());
                             } else {
-                                m.text.as_str()
-                            };
-                            ui.label(text);
+                                ui.label(m.text.as_str());
+                            }
                         });
                         if let (Some(tok), Some(tps)) = (m.tokens, m.tokens_per_sec) {
                             ui.label(
@@ -422,6 +480,7 @@ impl LuxonApp {
                 ui.add_space(6.0);
                 ui.selectable_value(&mut self.tab, SettingsTab::General, "General");
                 ui.selectable_value(&mut self.tab, SettingsTab::Providers, "Providers");
+                ui.selectable_value(&mut self.tab, SettingsTab::Models, "Models");
                 ui.selectable_value(&mut self.tab, SettingsTab::Parameters, "Parameters");
                 ui.selectable_value(&mut self.tab, SettingsTab::Assistant, "Assistant");
                 ui.selectable_value(&mut self.tab, SettingsTab::Engine, "Engine");
@@ -432,6 +491,7 @@ impl LuxonApp {
             egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
                 SettingsTab::General => self.tab_general(ui),
                 SettingsTab::Providers => self.tab_providers(ui),
+                SettingsTab::Models => self.tab_models(ui),
                 SettingsTab::Parameters => self.tab_parameters(ui),
                 SettingsTab::Assistant => self.tab_assistant(ui),
                 SettingsTab::Engine => self.tab_engine(ui),
@@ -530,6 +590,118 @@ impl LuxonApp {
         }
         if changed {
             store::save_providers(&self.providers);
+        }
+    }
+
+    fn tab_models(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Local Models (llama.cpp)");
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(
+                "luxon runs GGUF models through a managed llama-server subprocess                  (same engine as Jan, no C++ build). Drop .gguf files in the models                  folder, then pick one from the model selector.",
+            )
+            .weak(),
+        );
+        ui.add_space(10.0);
+
+        let mut changed = false;
+        ui.label("Models folder");
+        ui.horizontal(|ui| {
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.settings.models_dir)
+                        .desired_width(380.0)
+                        .hint_text(store::models_dir("").display().to_string()),
+                )
+                .changed();
+            if ui.button("Rescan").clicked() {
+                changed = true;
+            }
+        });
+        ui.monospace(store::models_dir(&self.settings.models_dir).display().to_string());
+
+        ui.add_space(8.0);
+        ui.label("llama-server binary");
+        changed |= ui
+            .add(
+                egui::TextEdit::singleline(&mut self.settings.llama_bin)
+                    .desired_width(380.0)
+                    .hint_text(store::llama_bin("").display().to_string()),
+            )
+            .changed();
+        let bin = store::llama_bin(&self.settings.llama_bin);
+        let (badge, color) = if bin.exists() {
+            ("found", egui::Color32::from_rgb(120, 200, 120))
+        } else {
+            ("missing", egui::Color32::from_rgb(220, 140, 120))
+        };
+        ui.horizontal(|ui| {
+            ui.monospace(bin.display().to_string());
+            ui.colored_label(color, badge);
+        });
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Available models").strong());
+            if ui.small_button("refresh").clicked() {
+                changed = true;
+            }
+        });
+        ui.add_space(4.0);
+        if self.local_models.is_empty() {
+            ui.label(egui::RichText::new("No .gguf models found.").weak());
+        } else {
+            let selected = if self.settings.selected_provider == "local" {
+                self.settings.selected_model.clone()
+            } else {
+                String::new()
+            };
+            let mut pick: Option<String> = None;
+            for lm in &self.local_models {
+                let is_sel = lm.path == selected;
+                let gb = lm.size_bytes as f64 / 1_073_741_824.0;
+                let label = format!("{}  ({:.2} GB)", lm.name, gb);
+                if ui.selectable_label(is_sel, label).clicked() {
+                    pick = Some(lm.path.clone());
+                }
+            }
+            if let Some(path) = pick {
+                self.settings.selected_provider = "local".to_owned();
+                self.settings.selected_model = path;
+                changed = true;
+            }
+        }
+
+        ui.add_space(12.0);
+        ui.separator();
+        // Server status + controls.
+        let (running, model) = {
+            match self.llama.lock() {
+                Ok(mut m) => (m.is_running(), m.running_model().map(|s| s.to_owned())),
+                Err(_) => (false, None),
+            }
+        };
+        ui.horizontal(|ui| {
+            ui.label("llama-server:");
+            if running {
+                ui.colored_label(
+                    egui::Color32::from_rgb(120, 200, 120),
+                    format!("running ({})", model.as_deref().map(local_label).unwrap_or_default()),
+                );
+                if ui.button("Stop").clicked() {
+                    if let Ok(mut m) = self.llama.lock() {
+                        m.stop();
+                    }
+                }
+            } else {
+                ui.colored_label(egui::Color32::GRAY, "stopped");
+            }
+        });
+
+        if changed {
+            store::save_settings(&self.settings);
+            self.refresh_local_models();
         }
     }
 
@@ -638,6 +810,18 @@ impl eframe::App for LuxonApp {
             View::Settings => self.settings_page(ui),
         });
     }
+}
+
+/// Short display label for a local model path (parent folder or file stem).
+fn local_label(path: &str) -> String {
+    let p = std::path::Path::new(path);
+    p.parent()
+        .and_then(|par| par.file_name())
+        .and_then(|x| x.to_str())
+        .filter(|s| *s != "models")
+        .map(|s| s.to_string())
+        .or_else(|| p.file_stem().and_then(|x| x.to_str()).map(|s| s.to_string()))
+        .unwrap_or_else(|| path.to_string())
 }
 
 fn truncate(s: &str, n: usize) -> String {

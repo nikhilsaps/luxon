@@ -135,6 +135,12 @@ pub struct Settings {
     pub ctx_size: u32,
     pub gpu_layers: i32,
     pub threads: i32,
+    /// Path to llama-server.exe ("" = managed copy under data/runtime).
+    #[serde(default)]
+    pub llama_bin: String,
+    /// Folder scanned for local GGUF models ("" = data/models).
+    #[serde(default)]
+    pub models_dir: String,
 }
 
 impl Default for Settings {
@@ -147,6 +153,8 @@ impl Default for Settings {
             ctx_size: 8192,
             gpu_layers: -1,
             threads: -1,
+            llama_bin: String::new(),
+            models_dir: String::new(),
         }
     }
 }

@@ -1,7 +1,8 @@
 //! Inference backends. The GUI only ever talks to the `Engine` trait and
 //! drains a channel of `GenEvent`s, so swapping MockEngine for a real HTTP /
-//! mistral.rs / llama.cpp backend changes nothing above.
+//! llama.cpp subprocess / mistral.rs backend changes nothing above.
 
+pub mod llamacpp;
 pub mod openai_http;
 
 use crate::model::{Message, Parameters};
@@ -9,6 +10,9 @@ use std::sync::mpsc::Receiver;
 
 /// A single event in a streaming generation.
 pub enum GenEvent {
+    /// Transient status shown in the pending bubble before the first token
+    /// (e.g. "loading model..."). Replaced once real tokens arrive.
+    Status(String),
     /// A chunk of generated text to append to the assistant message.
     Token(String),
     /// Generation finished cleanly, with final counters.
