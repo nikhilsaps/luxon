@@ -113,8 +113,8 @@ pub struct EngineConfig {
     pub providers: Vec<Provider>,
     /// OpenAI-format tool definitions (empty = tool calling off).
     pub tools: Vec<serde_json::Value>,
-    /// MCP manager used to execute tool calls.
-    pub mcp: Option<crate::mcp::McpManager>,
+    /// Executor that runs tool calls (MCP + RAG internal tools).
+    pub tool_exec: Option<std::sync::Arc<dyn crate::mcp::ToolExec>>,
 }
 
 impl EngineConfig {
@@ -152,8 +152,8 @@ impl EngineConfig {
                     self.model.clone(),
                     format!("{}:{}", p.id, self.model),
                 );
-                let eng = match (&self.mcp, self.tools.is_empty()) {
-                    (Some(mcp), false) => eng.with_tools(self.tools.clone(), mcp.clone()),
+                let eng = match (&self.tool_exec, self.tools.is_empty()) {
+                    (Some(exec), false) => eng.with_tools(self.tools.clone(), exec.clone()),
                     _ => eng,
                 };
                 return Box::new(eng);

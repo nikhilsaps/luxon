@@ -129,6 +129,12 @@ pub struct ToolResult {
     pub is_error: bool,
 }
 
+/// Anything that can execute a tool call by wire name. The chat tool-loop
+/// talks only to this, so MCP servers and RAG internal tools route uniformly.
+pub trait ToolExec: Send + Sync {
+    fn call(&self, name: &str, args: Value) -> Result<ToolResult, String>;
+}
+
 // ---------------------------------------------------------------------------
 // stdio JSON-RPC client for one server
 // ---------------------------------------------------------------------------

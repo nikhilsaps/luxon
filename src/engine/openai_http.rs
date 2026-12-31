@@ -15,7 +15,7 @@ pub struct OpenAiHttp {
     model: String,
     label: String,
     tools: Vec<Value>,
-    mcp: Option<crate::mcp::McpManager>,
+    tool_exec: Option<std::sync::Arc<dyn crate::mcp::ToolExec>>,
 }
 
 impl OpenAiHttp {
@@ -31,14 +31,18 @@ impl OpenAiHttp {
             model: model.into(),
             label: label.into(),
             tools: Vec::new(),
-            mcp: None,
+            tool_exec: None,
         }
     }
 
-    /// Attach MCP tools so this engine runs the tool-calling loop.
-    pub fn with_tools(mut self, tools: Vec<Value>, mcp: crate::mcp::McpManager) -> Self {
+    /// Attach tools + an executor so this engine runs the tool-calling loop.
+    pub fn with_tools(
+        mut self,
+        tools: Vec<Value>,
+        exec: std::sync::Arc<dyn crate::mcp::ToolExec>,
+    ) -> Self {
         self.tools = tools;
-        self.mcp = Some(mcp);
+        self.tool_exec = Some(exec);
         self
     }
 }
@@ -154,10 +158,10 @@ impl Engine for OpenAiHttp {
         let messages = build_messages(system, history);
         let params = params.clone();
         let model = self.model.clone();
-        if let (false, Some(mcp)) = (self.tools.is_empty(), self.mcp.clone()) {
+        if let (false, Some(exec)) = (self.tools.is_empty(), self.tool_exec.clone()) {
             let tools = self.tools.clone();
             std::thread::spawn(move || {
-                stream_chat_tools(&url, &api_key, &model, messages, &params, &tools, &mcp, &tx);
+                stream_chat_tools(&url, &api_key, &model, messages, &params, &tools, &exec, &tx);
             });
         } else {
             let body = build_body(&model, messages, &params);
@@ -180,7 +184,7 @@ pub fn stream_chat_tools(
     mut messages: Vec<Value>,
     params: &Parameters,
     tools: &[Value],
-    mcp: &crate::mcp::McpManager,
+    exec: &std::sync::Arc<dyn crate::mcp::ToolExec>,
     tx: &Sender<GenEvent>,
 ) {
     const MAX_ROUNDS: usize = 8;
@@ -308,7 +312,7 @@ pub fn stream_chat_tools(
         for (id, name, args) in &calls {
             let _ = tx.send(GenEvent::Status(format!("calling {name}...")));
             let parsed: Value = serde_json::from_str(args).unwrap_or(json!({}));
-            let (result_text, _is_err) = match mcp.call(name, parsed) {
+            let (result_text, _is_err) = match exec.call(name, parsed) {
                 Ok(r) => (r.text, r.is_error),
                 Err(e) => (format!("tool error: {e}"), true),
             };
@@ -396,7 +400,8 @@ mod tests {
         let params = crate::model::Parameters::default();
         let msgs = vec![json!({"role":"user","content":"echo loop-ok"})];
         let (tx, rx) = channel();
-        stream_chat_tools(&url, "", "test-model", msgs, &params, &tools, &mcp, &tx);
+        let exec = crate::rag::make_router(mcp.clone(), None, crate::rag::ThreadIndex::default());
+        stream_chat_tools(&url, "", "test-model", msgs, &params, &tools, &exec, &tx);
         drop(tx);
 
         let mut final_text = String::new();

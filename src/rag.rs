@@ -225,3 +225,204 @@ mod tests {
         assert_eq!(hits[0].4, "cats");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Embeddings (OpenAI-compatible /v1/embeddings)
+// ---------------------------------------------------------------------------
+
+/// Embedding endpoint config. base_url already includes the provider root
+/// (e.g. https://api.openai.com/v1 or http://127.0.0.1:8080/v1).
+#[derive(Clone, Default)]
+pub struct EmbedConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+}
+
+impl EmbedConfig {
+    pub fn is_ready(&self) -> bool {
+        !self.base_url.is_empty() && !self.model.is_empty()
+    }
+}
+
+/// Chunk + embed a document into an IndexedFile ready to push onto a
+/// ThreadIndex. `name` is the display name (file name); a fresh file_id is
+/// minted. Blocks on the embeddings endpoint.
+pub fn build_indexed_file(
+    cfg: &EmbedConfig,
+    name: &str,
+    text: &str,
+) -> Result<IndexedFile, String> {
+    let pieces = chunk_text(text, CHUNK_SIZE_CHARS, OVERLAP_CHARS);
+    if pieces.is_empty() {
+        return Err("document is empty after chunking".into());
+    }
+    let embeddings = embed_texts(cfg, &pieces)?;
+    if embeddings.len() != pieces.len() {
+        return Err(format!(
+            "embedding count {} != chunk count {}",
+            embeddings.len(),
+            pieces.len()
+        ));
+    }
+    let chunks = pieces
+        .into_iter()
+        .zip(embeddings)
+        .enumerate()
+        .map(|(order, (text, embedding))| Chunk { order, text, embedding })
+        .collect();
+    Ok(IndexedFile {
+        file_id: uuid::Uuid::new_v4().simple().to_string(),
+        name: name.to_string(),
+        chunks,
+    })
+}
+
+/// Embed a batch of texts. Returns one vector per input, in order.
+pub fn embed_texts(cfg: &EmbedConfig, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+    if !cfg.is_ready() {
+        return Err("no embedding model configured".into());
+    }
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let url = format!("{}/embeddings", cfg.base_url.trim_end_matches('/'));
+    let mut req = ureq::post(&url).header("Content-Type", "application/json");
+    if !cfg.api_key.is_empty() {
+        req = req.header("Authorization", &format!("Bearer {}", cfg.api_key));
+    }
+    let body = json!({ "model": cfg.model, "input": texts });
+    let mut resp = match req.send_json(&body) {
+        Ok(r) => r,
+        Err(ureq::Error::StatusCode(code)) => return Err(format!("embeddings HTTP {code}")),
+        Err(e) => return Err(format!("embeddings request failed: {e}")),
+    };
+    let v: Value = resp
+        .body_mut()
+        .read_json()
+        .map_err(|e| format!("bad embeddings response: {e}"))?;
+    let arr = v["data"]
+        .as_array()
+        .ok_or("embeddings response missing data[]")?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let emb = item["embedding"]
+            .as_array()
+            .ok_or("embedding entry missing vector")?
+            .iter()
+            .map(|x| x.as_f64().unwrap_or(0.0) as f32)
+            .collect();
+        out.push(emb);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// RagState + Router: execute the three internal tools for the active thread
+// ---------------------------------------------------------------------------
+
+use crate::mcp::{McpManager, ToolExec, ToolResult};
+use std::sync::Arc;
+
+/// Shared RAG state: embed config + a function to load a thread's index.
+/// Index loading is delegated to the store via a boxed loader so rag.rs stays
+/// free of store wiring.
+#[derive(Clone)]
+pub struct RagState {
+    pub embed: EmbedConfig,
+    pub top_k_cap: usize,
+}
+
+impl RagState {
+    pub fn new(embed: EmbedConfig) -> Self {
+        Self { embed, top_k_cap: 10 }
+    }
+
+    /// Execute a RAG tool against a thread's index.
+    pub fn handle(&self, index: &ThreadIndex, name: &str, args: Value) -> Result<ToolResult, String> {
+        match name {
+            "list_attachments" => {
+                let lines: Vec<String> = index
+                    .files
+                    .iter()
+                    .map(|f| format!("- {} (id={}, {} chunks)", f.name, f.file_id, f.chunks.len()))
+                    .collect();
+                let text = if lines.is_empty() {
+                    "No files attached to this thread.".to_string()
+                } else {
+                    format!("Attached files:\n{}", lines.join("\n"))
+                };
+                Ok(ToolResult { text, is_error: false })
+            }
+            "retrieve" => {
+                let query = args["query"].as_str().unwrap_or("").to_string();
+                if query.trim().is_empty() {
+                    return Err("retrieve needs a non-empty query".into());
+                }
+                let top_k = args["top_k"].as_u64().unwrap_or(DEFAULT_TOP_K as u64) as usize;
+                let file_ids: Vec<String> = args["file_ids"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                let q_emb = embed_texts(&self.embed, &[query])?
+                    .into_iter()
+                    .next()
+                    .ok_or("failed to embed query")?;
+                let hits = index.retrieve(&q_emb, top_k, &file_ids);
+                if hits.is_empty() {
+                    return Ok(ToolResult { text: "No relevant snippets found.".into(), is_error: false });
+                }
+                let text = hits
+                    .iter()
+                    .map(|(name, fid, order, score, t)| {
+                        format!("[{name} #{order} id={fid} score={score:.3}]\n{t}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                Ok(ToolResult { text, is_error: false })
+            }
+            "get_chunks" => {
+                let file_id = args["file_id"].as_str().unwrap_or("");
+                let start = args["start_order"].as_u64().unwrap_or(0) as usize;
+                let end = args["end_order"].as_u64().unwrap_or(start as u64) as usize;
+                let chunks = index.get_chunks(file_id, start, end);
+                if chunks.is_empty() {
+                    return Ok(ToolResult { text: "No chunks in that range.".into(), is_error: false });
+                }
+                let text = chunks
+                    .iter()
+                    .map(|(o, t)| format!("#{o}\n{t}"))
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                Ok(ToolResult { text, is_error: false })
+            }
+            _ => Err(format!("unknown rag tool: {name}")),
+        }
+    }
+}
+
+/// Routes a tool call to RAG internal tools or the MCP manager. Holds the
+/// active thread's index snapshot so retrieve/list/get_chunks have data.
+pub struct Router {
+    pub mcp: McpManager,
+    pub rag: Option<RagState>,
+    pub index: ThreadIndex,
+}
+
+impl ToolExec for Router {
+    fn call(&self, name: &str, args: Value) -> Result<ToolResult, String> {
+        if is_rag_tool(name) {
+            match &self.rag {
+                Some(r) => r.handle(&self.index, name, args),
+                None => Err("RAG is not configured (no embedding model)".into()),
+            }
+        } else {
+            self.mcp.call(name, args)
+        }
+    }
+}
+
+/// Convenience: build an Arc<dyn ToolExec> router.
+pub fn make_router(mcp: McpManager, rag: Option<RagState>, index: ThreadIndex) -> Arc<dyn ToolExec> {
+    Arc::new(Router { mcp, rag, index })
+}

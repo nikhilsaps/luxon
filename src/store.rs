@@ -114,6 +114,25 @@ pub fn save_thread(t: &Thread) {
     }
 }
 
+pub fn rag_index_path(thread_id: &str) -> PathBuf {
+    threads_dir().join(thread_id).join("rag_index.json")
+}
+
+pub fn load_rag_index(thread_id: &str) -> crate::rag::ThreadIndex {
+    fs::read_to_string(rag_index_path(thread_id))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_rag_index(thread_id: &str, index: &crate::rag::ThreadIndex) {
+    let dir = threads_dir().join(thread_id);
+    ensure(&dir);
+    if let Ok(j) = serde_json::to_string(index) {
+        let _ = fs::write(rag_index_path(thread_id), j);
+    }
+}
+
 pub fn delete_thread(id: &str) {
     let dir = threads_dir().join(id);
     let _ = fs::remove_dir_all(dir);

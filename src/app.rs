@@ -99,6 +99,15 @@ pub struct LuxonApp {
     mcp_new_name: String,
     mcp_new_command: String,
     mcp_new_args: String,
+    // ---- RAG ----
+    /// Enable retrieval tools (needs an embedding model configured).
+    rag_enabled: bool,
+    /// Vector index for the active thread.
+    rag_index: crate::rag::ThreadIndex,
+    /// Draft path for attaching a document.
+    rag_attach_path: String,
+    /// Last ingest/retrieval status for the UI.
+    rag_status: Option<String>,
 }
 
 impl LuxonApp {
@@ -149,7 +158,7 @@ impl LuxonApp {
                 log_dir: store::log_dir(),
                 providers: Vec::new(),
                 tools: Vec::new(),
-                mcp: None,
+                tool_exec: None,
             })),
             server_port: "1337".to_owned(),
             mcp: crate::mcp::McpManager::new(),
@@ -159,7 +168,14 @@ impl LuxonApp {
             mcp_new_name: String::new(),
             mcp_new_command: String::new(),
             mcp_new_args: String::new(),
+            rag_enabled: false,
+            rag_index: crate::rag::ThreadIndex::default(),
+            rag_attach_path: String::new(),
+            rag_status: None,
         };
+        app.rag_enabled = !app.settings.embed_provider.is_empty()
+            && !app.settings.embed_model.is_empty();
+        app.reload_rag_index();
         app.mcp.set_timeout(app.mcp_config.mcp_settings.tool_call_timeout_seconds);
         // Connect servers marked active in mcp_config.json.
         app.connect_active_mcp();
@@ -187,12 +203,30 @@ impl LuxonApp {
             threads: self.settings.threads,
             log_dir: store::log_dir(),
             providers: self.providers.clone(),
-            tools: if self.mcp_enabled {
-                self.mcp.all_tools().iter().map(|t| t.to_openai()).collect()
-            } else {
-                Vec::new()
+            tools: {
+                let mut t: Vec<serde_json::Value> = Vec::new();
+                if self.mcp_enabled {
+                    t.extend(self.mcp.all_tools().iter().map(|x| x.to_openai()));
+                }
+                let rag = self.rag_state();
+                if rag.is_some() && !self.rag_index.files.is_empty() {
+                    t.extend(crate::rag::tool_defs(crate::rag::DEFAULT_TOP_K.max(10)));
+                }
+                t
             },
-            mcp: if self.mcp_enabled { Some(self.mcp.clone()) } else { None },
+            tool_exec: {
+                let rag = self.rag_state();
+                let rag_active = rag.is_some() && !self.rag_index.files.is_empty();
+                if self.mcp_enabled || rag_active {
+                    Some(crate::rag::make_router(
+                        self.mcp.clone(),
+                        if rag_active { rag } else { None },
+                        self.rag_index.clone(),
+                    ))
+                } else {
+                    None
+                }
+            },
         }
     }
 
@@ -236,9 +270,46 @@ impl LuxonApp {
         self.engine_config().label()
     }
 
+    /// Load the vector index for the active thread (empty if none / no file).
+    fn reload_rag_index(&mut self) {
+        self.rag_index = match &self.active {
+            Some(id) => store::load_rag_index(id),
+            None => crate::rag::ThreadIndex::default(),
+        };
+    }
+
+    /// Embedding endpoint derived from the configured embed provider.
+    fn embed_config(&self) -> crate::rag::EmbedConfig {
+        let p = self
+            .providers
+            .iter()
+            .find(|p| p.id == self.settings.embed_provider);
+        match p {
+            Some(p) => crate::rag::EmbedConfig {
+                base_url: p.base_url.clone(),
+                api_key: p.api_key.clone(),
+                model: self.settings.embed_model.clone(),
+            },
+            None => crate::rag::EmbedConfig::default(),
+        }
+    }
+
+    /// RagState for the tool router, if RAG is on and embeddings are ready.
+    fn rag_state(&self) -> Option<crate::rag::RagState> {
+        if !self.rag_enabled {
+            return None;
+        }
+        let cfg = self.embed_config();
+        if !cfg.is_ready() {
+            return None;
+        }
+        Some(crate::rag::RagState::new(cfg))
+    }
+
     fn select_thread(&mut self, id: &str) {
         self.active = Some(id.to_owned());
         self.messages = store::load_messages(id);
+        self.reload_rag_index();
         if let Some(aid) = self
             .threads
             .iter()
@@ -256,6 +327,7 @@ impl LuxonApp {
         self.active = None;
         self.messages.clear();
         self.input.clear();
+        self.rag_index = crate::rag::ThreadIndex::default();
         self.view = View::Chat;
     }
 
@@ -269,6 +341,7 @@ impl LuxonApp {
                 .as_ref()
                 .map(|i| store::load_messages(i))
                 .unwrap_or_default();
+            self.reload_rag_index();
         }
     }
 
@@ -600,10 +673,115 @@ impl LuxonApp {
         }
     }
 
+    /// Attachment strip shown above the composer when RAG is on: indexed file
+    /// chips (with remove), a path field, and an Index button.
+    fn attachments_bar(&mut self, ui: &mut egui::Ui) {
+        let ready = self.embed_config().is_ready();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("\u{1F4CE} docs").small().weak());
+            let mut remove: Option<String> = None;
+            for f in &self.rag_index.files {
+                let chunks = f.chunks.len();
+                if ui
+                    .button(egui::RichText::new(format!("{} ({chunks}) \u{00D7}", f.name)).small())
+                    .on_hover_text("Remove from index")
+                    .clicked()
+                {
+                    remove = Some(f.file_id.clone());
+                }
+            }
+            if let Some(fid) = remove {
+                self.rag_index.files.retain(|f| f.file_id != fid);
+                if let Some(id) = self.active.clone() {
+                    store::save_rag_index(&id, &self.rag_index);
+                }
+                self.rag_status = Some("Removed document.".to_owned());
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [ui.available_width() - 90.0, 24.0],
+                egui::TextEdit::singleline(&mut self.rag_attach_path)
+                    .hint_text("path to a .txt / .md file to index"),
+            );
+            if ui.add_enabled(ready, egui::Button::new("Index")).clicked() {
+                self.ingest_attachment();
+            }
+        });
+        if !ready {
+            ui.label(
+                egui::RichText::new(
+                    "Set an embedding provider + model in Settings \u{2192} Tools to index.",
+                )
+                .small()
+                .weak(),
+            );
+        }
+        if let Some(st) = self.rag_status.clone() {
+            ui.label(egui::RichText::new(st).small().weak());
+        }
+        ui.add_space(4.0);
+    }
+
+    /// Read the drafted path, chunk + embed it, add to the active thread index.
+    fn ingest_attachment(&mut self) {
+        let path = self.rag_attach_path.trim().to_owned();
+        if path.is_empty() {
+            return;
+        }
+        // A thread must exist to attach to; create an empty one if needed.
+        if self.active.is_none() {
+            let name = std::path::Path::new(&path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Untitled".to_owned());
+            let mut t = Thread::new(name, self.engine_label());
+            let idx = self.active_asst.min(self.assistants.len().saturating_sub(1));
+            if !self.assistants.is_empty() {
+                t.assistant_id = self.assistants[idx].id.clone();
+            }
+            let id = t.id.clone();
+            store::save_thread(&t);
+            self.threads.insert(0, t);
+            self.active = Some(id);
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.rag_status = Some(format!("Read failed: {e}"));
+                return;
+            }
+        };
+        let name = std::path::Path::new(&path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.clone());
+        let cfg = self.embed_config();
+        self.rag_status = Some(format!("Embedding {name}..."));
+        match crate::rag::build_indexed_file(&cfg, &name, &text) {
+            Ok(file) => {
+                let chunks = file.chunks.len();
+                self.rag_index.files.retain(|f| f.name != file.name);
+                self.rag_index.files.push(file);
+                if let Some(id) = self.active.clone() {
+                    store::save_rag_index(&id, &self.rag_index);
+                }
+                self.rag_attach_path.clear();
+                self.rag_status = Some(format!("Indexed {name} ({chunks} chunks)."));
+            }
+            Err(e) => {
+                self.rag_status = Some(format!("Index failed: {e}"));
+            }
+        }
+    }
+
     fn chat(&mut self, ui: &mut egui::Ui) {
         let busy = self.generating.is_some();
         egui::Panel::bottom("composer").show(ui, |ui| {
             ui.add_space(6.0);
+            if self.rag_enabled {
+                self.attachments_bar(ui);
+            }
             ui.horizontal(|ui| {
                 let resp = ui.add_sized(
                     [ui.available_width() - 72.0, 28.0],
@@ -1613,6 +1791,105 @@ impl LuxonApp {
                     );
                 });
             }
+        }
+
+        // ---- RAG (document retrieval) ----
+        ui.add_space(space::S3);
+        ui.separator();
+        ui.add_space(space::S2);
+        let embed_before = (
+            self.settings.embed_provider.clone(),
+            self.settings.embed_model.clone(),
+        );
+        ui.label(egui::RichText::new("Retrieval (RAG)").strong());
+        ui.label(
+            egui::RichText::new(
+                "Attach documents to a chat; the model retrieves relevant snippets                  through internal tools (retrieve / list_attachments / get_chunks),                  the same approach Jan uses. Needs an embedding model.",
+            )
+            .weak(),
+        );
+        ui.add_space(space::S2);
+
+        let mut rag_on = self.rag_enabled;
+        if ui
+            .checkbox(&mut rag_on, "Enable document retrieval in chat")
+            .changed()
+        {
+            self.rag_enabled = rag_on;
+        }
+        ui.add_space(space::S1);
+
+        egui::Grid::new("rag_embed_cfg")
+            .num_columns(2)
+            .spacing([space::S3 as f32, space::S1 as f32])
+            .show(ui, |ui| {
+                ui.label("Embedding provider");
+                egui::ComboBox::from_id_salt("embed_provider")
+                    .selected_text(if self.settings.embed_provider.is_empty() {
+                        "(none)".to_owned()
+                    } else {
+                        self.settings.embed_provider.clone()
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.settings.embed_provider,
+                            String::new(),
+                            "(none)",
+                        );
+                        for p in &self.providers {
+                            ui.selectable_value(
+                                &mut self.settings.embed_provider,
+                                p.id.clone(),
+                                &p.name,
+                            );
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Embedding model");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.embed_model)
+                        .hint_text("e.g. text-embedding-3-small / nomic-embed-text"),
+                );
+                ui.end_row();
+            });
+
+        ui.add_space(space::S1);
+        if self.embed_config().is_ready() {
+            ui.label(
+                egui::RichText::new("\u{2714} embeddings configured")
+                    .small()
+                    .color(egui::Color32::from_rgb(0x54, 0xa9, 0x79)),
+            );
+        } else {
+            ui.label(
+                egui::RichText::new(
+                    "Pick a provider and model to enable retrieval. Attach docs from the \u{1F4CE} strip above the composer.",
+                )
+                .small()
+                .weak(),
+            );
+        }
+        ui.add_space(space::S1);
+        ui.label(
+            egui::RichText::new(format!(
+                "Active thread index: {} file(s), {} chunk(s).",
+                self.rag_index.files.len(),
+                self.rag_index.total_chunks(),
+            ))
+            .small()
+            .weak(),
+        );
+
+        if embed_before
+            != (
+                self.settings.embed_provider.clone(),
+                self.settings.embed_model.clone(),
+            )
+        {
+            self.rag_enabled = !self.settings.embed_provider.is_empty()
+                && !self.settings.embed_model.is_empty();
+            store::save_settings(&self.settings);
         }
     }
 

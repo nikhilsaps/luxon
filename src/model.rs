@@ -152,6 +152,12 @@ pub struct Settings {
     /// UI zoom / font scale (1.0 = default).
     #[serde(default = "default_font_scale")]
     pub font_scale: f32,
+    /// Provider id used for RAG embeddings ("" = none; disables retrieval).
+    #[serde(default)]
+    pub embed_provider: String,
+    /// Embedding model id within that provider.
+    #[serde(default)]
+    pub embed_model: String,
 }
 
 pub fn default_font_scale() -> f32 {
@@ -171,6 +177,8 @@ impl Default for Settings {
             llama_bin: String::new(),
             models_dir: String::new(),
             font_scale: 1.0,
+            embed_provider: String::new(),
+            embed_model: String::new(),
         }
     }
 }
