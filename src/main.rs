@@ -9,6 +9,7 @@ mod markdown;
 mod mcp;
 mod model;
 mod providers;
+mod rag;
 mod server;
 mod store;
 mod theme;
