@@ -20,6 +20,14 @@ enum View {
     Settings,
 }
 
+/// A deferred per-message action (collected during rendering, applied after).
+enum MsgAction {
+    Edit(usize),
+    Delete(usize),
+    Branch(usize),
+    Regen,
+}
+
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum SettingsTab {
     General,
@@ -203,10 +211,14 @@ impl LuxonApp {
         }
 
         self.messages.push(Message::new(Role::User, text));
-        // Placeholder assistant message that tokens stream into.
+        self.start_generation();
+    }
+
+    /// Push a fresh assistant placeholder and kick off streaming on the current
+    /// message history. Shared by submit() and regenerate().
+    fn start_generation(&mut self) {
         self.messages.push(Message::new(Role::Assistant, String::new()));
         self.persist_active();
-
         let system = self
             .assistant
             .instructions
@@ -217,6 +229,63 @@ impl LuxonApp {
         let gen = engine.start(&system, &history, &self.assistant.parameters);
         self.generating = Some(gen);
         self.gen_status = Some("starting...".to_owned());
+    }
+
+    /// Regenerate the last assistant turn: drop trailing assistant messages
+    /// back to the last user message, then stream a new reply.
+    fn regenerate(&mut self) {
+        if self.generating.is_some() {
+            return;
+        }
+        while matches!(self.messages.last().map(|m| m.role), Some(Role::Assistant)) {
+            self.messages.pop();
+        }
+        if self.messages.is_empty() {
+            self.persist_active();
+            return;
+        }
+        self.start_generation();
+    }
+
+    /// Delete a single message by index.
+    fn delete_message(&mut self, idx: usize) {
+        if idx < self.messages.len() {
+            self.messages.remove(idx);
+            self.persist_active();
+        }
+    }
+
+    /// Edit a user message: pull its text back into the composer and drop it +
+    /// everything after, so the user can resend.
+    fn edit_message(&mut self, idx: usize) {
+        if self.generating.is_some() || idx >= self.messages.len() {
+            return;
+        }
+        self.input = self.messages[idx].text.clone();
+        self.messages.truncate(idx);
+        self.persist_active();
+    }
+
+    /// Branch: clone the conversation up to and including `idx` into a new
+    /// thread and switch to it.
+    fn branch_from(&mut self, idx: usize) {
+        if idx >= self.messages.len() {
+            return;
+        }
+        let slice: Vec<Message> = self.messages[..=idx].to_vec();
+        let title = slice
+            .iter()
+            .find(|m| m.role == Role::User)
+            .map(|m| m.text.chars().take(40).collect::<String>())
+            .unwrap_or_else(|| "branch".to_owned());
+        let t = Thread::new(title, self.engine_label());
+        let id = t.id.clone();
+        store::save_thread(&t);
+        store::save_messages(&id, &slice);
+        self.threads.insert(0, t);
+        self.active = Some(id);
+        self.messages = slice;
+        self.view = View::Chat;
     }
 
     /// Drain streamed tokens into the last (assistant) message.
@@ -425,6 +494,7 @@ impl LuxonApp {
             ui.add_space(6.0);
         });
 
+        let mut action: Option<MsgAction> = None;
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
@@ -436,8 +506,9 @@ impl LuxonApp {
                             egui::RichText::new("Start a conversation below.").weak(),
                         );
                     }
-                    for m in &self.messages {
-                        let (who, color) = match m.role {
+                    let count = self.messages.len();
+                    for idx in 0..count {
+                        let (who, color) = match self.messages[idx].role {
                             Role::User => ("you", egui::Color32::from_rgb(120, 170, 255)),
                             Role::Assistant => {
                                 ("luxon", egui::Color32::from_rgb(170, 225, 150))
@@ -446,19 +517,22 @@ impl LuxonApp {
                                 ("system", egui::Color32::from_rgb(200, 180, 120))
                             }
                         };
-                        ui.horizontal_wrapped(|ui| {
-                            ui.colored_label(color, format!("{who}:"));
-                            if m.text.is_empty() && busy {
-                                let st = self
-                                    .gen_status
-                                    .clone()
-                                    .unwrap_or_else(|| "...".to_owned());
-                                ui.label(egui::RichText::new(st).italics().weak());
-                            } else {
-                                ui.label(m.text.as_str());
-                            }
-                        });
-                        if let (Some(tok), Some(tps)) = (m.tokens, m.tokens_per_sec) {
+                        let is_last = idx + 1 == count;
+                        let role = self.messages[idx].role;
+                        let empty = self.messages[idx].text.is_empty();
+                        ui.colored_label(color, format!("{who}:"));
+                        if empty && busy {
+                            let st = self
+                                .gen_status
+                                .clone()
+                                .unwrap_or_else(|| "...".to_owned());
+                            ui.label(egui::RichText::new(st).italics().weak());
+                        } else {
+                            crate::markdown::render(ui, &self.messages[idx].text);
+                        }
+                        let (tok, tps) =
+                            (self.messages[idx].tokens, self.messages[idx].tokens_per_sec);
+                        if let (Some(tok), Some(tps)) = (tok, tps) {
                             ui.label(
                                 egui::RichText::new(format!(
                                     "{tok} tokens · {tps:.1} tok/s"
@@ -467,10 +541,45 @@ impl LuxonApp {
                                 .weak(),
                             );
                         }
-                        ui.add_space(8.0);
+                        if !(empty && busy) {
+                            ui.horizontal(|ui| {
+                                let text = self.messages[idx].text.clone();
+                                if ui.small_button("Copy").clicked() {
+                                    ui.ctx().copy_text(text);
+                                }
+                                if role == Role::User
+                                    && !busy
+                                    && ui.small_button("Edit").clicked()
+                                {
+                                    action = Some(MsgAction::Edit(idx));
+                                }
+                                if role == Role::Assistant
+                                    && is_last
+                                    && !busy
+                                    && ui.small_button("Regenerate").clicked()
+                                {
+                                    action = Some(MsgAction::Regen);
+                                }
+                                if !busy && ui.small_button("Branch").clicked() {
+                                    action = Some(MsgAction::Branch(idx));
+                                }
+                                if !busy && ui.small_button("Delete").clicked() {
+                                    action = Some(MsgAction::Delete(idx));
+                                }
+                            });
+                        }
+                        ui.add_space(10.0);
                     }
                 });
         });
+
+        match action {
+            Some(MsgAction::Edit(i)) => self.edit_message(i),
+            Some(MsgAction::Delete(i)) => self.delete_message(i),
+            Some(MsgAction::Branch(i)) => self.branch_from(i),
+            Some(MsgAction::Regen) => self.regenerate(),
+            None => {}
+        }
     }
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {

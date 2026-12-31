@@ -4,6 +4,7 @@
 
 mod app;
 mod engine;
+mod markdown;
 mod model;
 mod providers;
 mod store;
