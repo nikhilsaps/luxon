@@ -44,6 +44,38 @@ pub fn load_assistant() -> Assistant {
         .unwrap_or_default()
 }
 
+/// Load every assistant under assistants/<id>/assistant.json, sorted by name.
+/// Falls back to a single default assistant when none exist on disk.
+pub fn load_assistants() -> Vec<Assistant> {
+    let dir = data_root().join("assistants");
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let f = e.path().join("assistant.json");
+            if let Some(a) = fs::read_to_string(&f)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Assistant>(&s).ok())
+            {
+                out.push(a);
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(Assistant::default());
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+/// Remove an assistant's folder. No-op for the built-in "luxon" default.
+pub fn delete_assistant(id: &str) {
+    if id == "luxon" {
+        return;
+    }
+    let dir = data_root().join("assistants").join(id);
+    let _ = fs::remove_dir_all(dir);
+}
+
 pub fn save_assistant(a: &Assistant) {
     let dir = data_root().join("assistants").join(&a.id);
     ensure(&dir);

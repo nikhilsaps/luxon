@@ -96,8 +96,15 @@ pub struct Thread {
     pub id: String,
     pub title: String,
     pub model_id: String,
+    /// Id of the assistant (persona) bound to this conversation.
+    #[serde(default = "default_assistant_id")]
+    pub assistant_id: String,
     pub created: i64,
     pub updated: i64,
+}
+
+pub fn default_assistant_id() -> String {
+    "luxon".to_owned()
 }
 
 impl Thread {
@@ -107,6 +114,7 @@ impl Thread {
             id: uuid::Uuid::new_v4().to_string(),
             title: title.into(),
             model_id: model_id.into(),
+            assistant_id: default_assistant_id(),
             created: now,
             updated: now,
         }

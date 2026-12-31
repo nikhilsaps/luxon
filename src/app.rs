@@ -52,7 +52,8 @@ enum SettingsTab {
 
 pub struct LuxonApp {
     settings: Settings,
-    assistant: Assistant,
+    assistants: Vec<Assistant>,
+    active_asst: usize,
     providers: Vec<Provider>,
     threads: Vec<Thread>,
     active: Option<String>,
@@ -82,7 +83,7 @@ pub struct LuxonApp {
 impl LuxonApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         let settings = store::load_settings();
-        let assistant = store::load_assistant();
+        let assistants = store::load_assistants();
         let providers = store::load_providers();
         let threads = store::list_threads();
         let active = threads.first().map(|t| t.id.clone());
@@ -94,7 +95,8 @@ impl LuxonApp {
             store::scan_models(&store::models_dir(&settings.models_dir));
         Self {
             settings,
-            assistant,
+            assistants,
+            active_asst: 0,
             providers,
             threads,
             active,
@@ -181,6 +183,16 @@ impl LuxonApp {
     fn select_thread(&mut self, id: &str) {
         self.active = Some(id.to_owned());
         self.messages = store::load_messages(id);
+        if let Some(aid) = self
+            .threads
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.assistant_id.clone())
+        {
+            if let Some(i) = self.assistants.iter().position(|a| a.id == aid) {
+                self.active_asst = i;
+            }
+        }
         self.view = View::Chat;
     }
 
@@ -228,7 +240,9 @@ impl LuxonApp {
         // Create a thread on first message.
         if self.active.is_none() {
             let title: String = text.chars().take(40).collect();
-            let t = Thread::new(title, self.engine_label());
+            let mut t = Thread::new(title, self.engine_label());
+            let idx = self.active_asst.min(self.assistants.len().saturating_sub(1));
+            t.assistant_id = self.assistants[idx].id.clone();
             let id = t.id.clone();
             store::save_thread(&t);
             self.threads.insert(0, t);
@@ -245,14 +259,15 @@ impl LuxonApp {
     fn start_generation(&mut self) {
         self.messages.push(Message::new(Role::Assistant, String::new()));
         self.persist_active();
-        let system = self
-            .assistant
+        let idx = self.active_asst.min(self.assistants.len().saturating_sub(1));
+        let system = self.assistants[idx]
             .instructions
             .replace("{{current_date}}", "2026-12-31");
+        let params = self.assistants[idx].parameters.clone();
         // History excludes the empty placeholder we just pushed.
         let history = self.messages[..self.messages.len() - 1].to_vec();
         let engine = self.current_engine();
-        let gen = engine.start(&system, &history, &self.assistant.parameters);
+        let gen = engine.start(&system, &history, &params);
         self.generating = Some(gen);
         self.gen_status = Some("starting...".to_owned());
     }
@@ -407,9 +422,36 @@ impl LuxonApp {
                     };
                 }
                 self.model_picker(ui);
+                self.assistant_picker(ui);
             });
         });
         ui.add_space(4.0);
+    }
+
+    fn assistant_picker(&mut self, ui: &mut egui::Ui) {
+        let idx = self.active_asst.min(self.assistants.len().saturating_sub(1));
+        let name = self.assistants[idx].name.clone();
+        let mut pick: Option<usize> = None;
+        egui::ComboBox::from_id_salt("header_asst")
+            .selected_text(name)
+            .show_ui(ui, |ui| {
+                for (i, a) in self.assistants.iter().enumerate() {
+                    if ui.selectable_label(i == idx, a.name.clone()).clicked() {
+                        pick = Some(i);
+                    }
+                }
+            });
+        if let Some(i) = pick {
+            self.active_asst = i;
+            // Rebind the active thread to this assistant.
+            if let Some(id) = self.active.clone() {
+                let aid = self.assistants[i].id.clone();
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == id) {
+                    t.assistant_id = aid;
+                    store::save_thread(t);
+                }
+            }
+        }
     }
 
     fn model_picker(&mut self, ui: &mut egui::Ui) {
@@ -1047,7 +1089,13 @@ impl LuxonApp {
     fn tab_parameters(&mut self, ui: &mut egui::Ui) {
         ui.heading("Model Parameters");
         ui.add_space(8.0);
-        let p = &mut self.assistant.parameters;
+        let idx = self.active_asst.min(self.assistants.len().saturating_sub(1));
+        ui.label(
+            egui::RichText::new(format!("for assistant: {}", self.assistants[idx].name))
+                .weak(),
+        );
+        ui.add_space(4.0);
+        let p = &mut self.assistants[idx].parameters;
         let mut changed = false;
         changed |= ui
             .add(egui::Slider::new(&mut p.temperature, 0.0..=2.0).text("temperature"))
@@ -1065,27 +1113,80 @@ impl LuxonApp {
             .add(egui::Slider::new(&mut p.max_tokens, 64..=8192).text("max_tokens"))
             .changed();
         if changed {
-            store::save_assistant(&self.assistant);
+            store::save_assistant(&self.assistants[idx]);
         }
     }
 
     fn tab_assistant(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Assistant");
+        ui.heading("Assistants");
         ui.add_space(8.0);
+        // Row of actions.
+        let mut save_idx: Option<usize> = None;
+        let mut delete_id: Option<String> = None;
+        ui.horizontal(|ui| {
+            if ui.button("+  New").clicked() {
+                let mut a = Assistant::default();
+                a.id = uuid::Uuid::new_v4().simple().to_string();
+                a.name = "new assistant".to_owned();
+                a.instructions = "You are a helpful assistant.".to_owned();
+                store::save_assistant(&a);
+                self.assistants.push(a);
+                self.active_asst = self.assistants.len() - 1;
+            }
+            let idx = self.active_asst.min(self.assistants.len().saturating_sub(1));
+            let can_delete = self.assistants.len() > 1 && self.assistants[idx].id != "luxon";
+            if ui
+                .add_enabled(can_delete, egui::Button::new("Delete"))
+                .clicked()
+            {
+                delete_id = Some(self.assistants[idx].id.clone());
+            }
+        });
+        ui.separator();
+        // Picker.
+        let idx = self.active_asst.min(self.assistants.len().saturating_sub(1));
+        egui::ComboBox::from_id_salt("asst_picker")
+            .selected_text(self.assistants[idx].name.clone())
+            .show_ui(ui, |ui| {
+                for (i, a) in self.assistants.iter().enumerate() {
+                    ui.selectable_value(&mut self.active_asst, i, a.name.clone());
+                }
+            });
+        ui.add_space(8.0);
+        let idx = self.active_asst.min(self.assistants.len().saturating_sub(1));
         let mut changed = false;
         ui.label("Name");
-        changed |= ui.text_edit_singleline(&mut self.assistant.name).changed();
-        ui.add_space(8.0);
+        changed |= ui
+            .text_edit_singleline(&mut self.assistants[idx].name)
+            .changed();
+        ui.add_space(6.0);
+        ui.label("Description");
+        changed |= ui
+            .text_edit_singleline(&mut self.assistants[idx].description)
+            .changed();
+        ui.add_space(6.0);
         ui.label("System prompt (instructions)");
         changed |= ui
             .add(
-                egui::TextEdit::multiline(&mut self.assistant.instructions)
+                egui::TextEdit::multiline(&mut self.assistants[idx].instructions)
                     .desired_rows(8)
                     .desired_width(f32::INFINITY),
             )
             .changed();
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("{{current_date}} expands to today's date.").weak().small(),
+        );
         if changed {
-            store::save_assistant(&self.assistant);
+            save_idx = Some(idx);
+        }
+        if let Some(i) = save_idx {
+            store::save_assistant(&self.assistants[i]);
+        }
+        if let Some(id) = delete_id {
+            store::delete_assistant(&id);
+            self.assistants.retain(|a| a.id != id);
+            self.active_asst = 0;
         }
     }
 
