@@ -67,7 +67,7 @@ impl LlamaManager {
 
         if !bin.exists() {
             return Err(format!(
-                "llama-server not found at {}. Download the runtime in Settings > Models.",
+                "llama-server not found at {}. Unzip a llama.cpp release (see README) and set its path in Settings > Local (llama.cpp).",
                 bin.display()
             ));
         }
