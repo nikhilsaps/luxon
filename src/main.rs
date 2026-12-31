@@ -10,6 +10,7 @@ mod model;
 mod providers;
 mod server;
 mod store;
+mod theme;
 
 use app::LuxonApp;
 use eframe::egui;

@@ -68,6 +68,7 @@ pub struct LuxonApp {
     theme_applied: bool,
     /// An in-flight generation; its tokens stream into the last message.
     generating: Option<Generation>,
+    gen_error: Option<String>,
     /// Transient status for the pending bubble (e.g. "loading model...").
     gen_status: Option<String>,
     /// Managed llama.cpp subprocess (shared with LlamaEngine).
@@ -114,6 +115,7 @@ impl LuxonApp {
             tab: SettingsTab::General,
             theme_applied: false,
             generating: None,
+            gen_error: None,
             gen_status: None,
             llama: LlamaManager::shared(),
             local_models,
@@ -170,11 +172,7 @@ impl LuxonApp {
     }
 
     fn apply_theme(&self, ctx: &egui::Context) {
-        match self.settings.theme {
-            ThemeMode::Dark => ctx.set_visuals(egui::Visuals::dark()),
-            ThemeMode::Light => ctx.set_visuals(egui::Visuals::light()),
-            ThemeMode::System => {}
-        }
+        crate::theme::apply(ctx, self.settings.theme);
     }
 
     /// Build the engine for the currently selected provider+model, or the mock
@@ -264,6 +262,7 @@ impl LuxonApp {
     /// Push a fresh assistant placeholder and kick off streaming on the current
     /// message history. Shared by submit() and regenerate().
     fn start_generation(&mut self) {
+        self.gen_error = None;
         self.messages.push(Message::new(Role::Assistant, String::new()));
         self.persist_active();
         let idx = self.active_asst.min(self.assistants.len().saturating_sub(1));
@@ -374,6 +373,7 @@ impl LuxonApp {
         }
 
         if let Some(e) = err {
+            self.gen_error = Some(e.clone());
             if let Some(last) = self.messages.last_mut() {
                 if last.text.is_empty() {
                     last.text = format!("[error] {e}");
@@ -577,15 +577,25 @@ impl LuxonApp {
         });
 
         let mut action: Option<MsgAction> = None;
+        let mut retry = false;
         egui::CentralPanel::default().show(ui, |ui| {
+            if let Some(e) = self.gen_error.clone() {
+                ui.add_space(crate::theme::space::S2);
+                if crate::theme::error_state(ui, &e, "Retry") {
+                    retry = true;
+                }
+                ui.add_space(crate::theme::space::S2);
+            }
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
                     if self.messages.is_empty() {
-                        ui.add_space(20.0);
-                        ui.label(
-                            egui::RichText::new("Start a conversation below.").weak(),
+                        crate::theme::empty_state(
+                            ui,
+                            "\u{1F4AC}",
+                            "Start a conversation",
+                            "Type a message below to begin chatting with your model.",
                         );
                     }
                     let count = self.messages.len();
@@ -655,6 +665,9 @@ impl LuxonApp {
                 });
         });
 
+        if retry {
+            self.regenerate();
+        }
         match action {
             Some(MsgAction::Edit(i)) => self.edit_message(i),
             Some(MsgAction::Delete(i)) => self.delete_message(i),
@@ -831,6 +844,15 @@ impl LuxonApp {
                             );
                         });
                     }
+                } else if self.hub_rx.is_some() && self.hub_models.is_empty() {
+                    crate::theme::skeleton_rows(ui, 6);
+                } else if self.hub_models.is_empty() && !self.hub_query.trim().is_empty() {
+                    crate::theme::empty_state(
+                        ui,
+                        "\u{1F50D}",
+                        "No models found",
+                        "Try a different search, e.g. a model family or quant.",
+                    );
                 } else {
                     // Model search results.
                     let models = self.hub_models.clone();
@@ -1073,7 +1095,12 @@ impl LuxonApp {
         });
         ui.add_space(4.0);
         if self.local_models.is_empty() {
-            ui.label(egui::RichText::new("No .gguf models found.").weak());
+            crate::theme::empty_state(
+                ui,
+                "\u{1F4E6}",
+                "No local models yet",
+                "Download a GGUF from the Model Hub, or set your models folder above.",
+            );
         } else {
             let selected = if self.settings.selected_provider == "local" {
                 self.settings.selected_model.clone()
