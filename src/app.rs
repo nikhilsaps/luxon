@@ -1,10 +1,14 @@
 //! The luxon application: a Jan-shaped shell with a thread sidebar, a chat
-//! view, and a tabbed settings page. Engine-agnostic (talks to the trait only).
+//! view with streaming replies + a model picker, and a tabbed settings page
+//! (incl. remote providers). Engine-agnostic: talks only to the Engine trait
+//! and drains a channel of GenEvents.
 
 use eframe::egui;
 
-use crate::engine::{Engine, MockEngine};
+use crate::engine::openai_http::OpenAiHttp;
+use crate::engine::{Engine, GenEvent, Generation, MockEngine};
 use crate::model::{Assistant, Message, Role, Settings, ThemeMode, Thread};
+use crate::providers::Provider;
 use crate::store;
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -16,6 +20,7 @@ enum View {
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum SettingsTab {
     General,
+    Providers,
     Parameters,
     Assistant,
     Engine,
@@ -23,9 +28,9 @@ enum SettingsTab {
 }
 
 pub struct LuxonApp {
-    engine: Box<dyn Engine>,
     settings: Settings,
     assistant: Assistant,
+    providers: Vec<Provider>,
     threads: Vec<Thread>,
     active: Option<String>,
     messages: Vec<Message>,
@@ -33,12 +38,15 @@ pub struct LuxonApp {
     view: View,
     tab: SettingsTab,
     theme_applied: bool,
+    /// An in-flight generation; its tokens stream into the last message.
+    generating: Option<Generation>,
 }
 
 impl LuxonApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         let settings = store::load_settings();
         let assistant = store::load_assistant();
+        let providers = store::load_providers();
         let threads = store::list_threads();
         let active = threads.first().map(|t| t.id.clone());
         let messages = active
@@ -46,9 +54,9 @@ impl LuxonApp {
             .map(|id| store::load_messages(id))
             .unwrap_or_default();
         Self {
-            engine: Box::new(MockEngine::new()),
             settings,
             assistant,
+            providers,
             threads,
             active,
             messages,
@@ -56,6 +64,7 @@ impl LuxonApp {
             view: View::Chat,
             tab: SettingsTab::General,
             theme_applied: false,
+            generating: None,
         }
     }
 
@@ -65,6 +74,35 @@ impl LuxonApp {
             ThemeMode::Light => ctx.set_visuals(egui::Visuals::light()),
             ThemeMode::System => {}
         }
+    }
+
+    /// Build the engine for the currently selected provider+model, or the mock
+    /// engine when nothing usable is selected.
+    fn current_engine(&self) -> Box<dyn Engine> {
+        let pid = &self.settings.selected_provider;
+        if !pid.is_empty() && !self.settings.selected_model.is_empty() {
+            if let Some(p) = self.providers.iter().find(|p| &p.id == pid) {
+                if p.active && !p.api_key.is_empty() {
+                    return Box::new(OpenAiHttp::new(
+                        p.base_url.clone(),
+                        p.api_key.clone(),
+                        self.settings.selected_model.clone(),
+                        format!("{}:{}", p.id, self.settings.selected_model),
+                    ));
+                }
+            }
+        }
+        Box::new(MockEngine::new())
+    }
+
+    fn engine_label(&self) -> String {
+        if self.settings.selected_provider.is_empty() || self.settings.selected_model.is_empty() {
+            return "mock".to_owned();
+        }
+        format!(
+            "{}:{}",
+            self.settings.selected_provider, self.settings.selected_model
+        )
     }
 
     fn select_thread(&mut self, id: &str) {
@@ -93,7 +131,21 @@ impl LuxonApp {
         }
     }
 
+    fn persist_active(&mut self) {
+        if let Some(id) = self.active.clone() {
+            store::save_messages(&id, &self.messages);
+            if let Some(t) = self.threads.iter_mut().find(|t| t.id == id) {
+                t.updated = crate::model::now_ms();
+                store::save_thread(t);
+            }
+            self.threads.sort_by(|a, b| b.updated.cmp(&a.updated));
+        }
+    }
+
     fn submit(&mut self) {
+        if self.generating.is_some() {
+            return;
+        }
         let text = self.input.trim().to_owned();
         if text.is_empty() {
             return;
@@ -103,7 +155,7 @@ impl LuxonApp {
         // Create a thread on first message.
         if self.active.is_none() {
             let title: String = text.chars().take(40).collect();
-            let t = Thread::new(title, self.settings.default_model.clone());
+            let t = Thread::new(title, self.engine_label());
             let id = t.id.clone();
             store::save_thread(&t);
             self.threads.insert(0, t);
@@ -112,24 +164,76 @@ impl LuxonApp {
         }
 
         self.messages.push(Message::new(Role::User, text));
+        // Placeholder assistant message that tokens stream into.
+        self.messages.push(Message::new(Role::Assistant, String::new()));
+        self.persist_active();
 
         let system = self
             .assistant
             .instructions
-            .replace("{{current_date}}", "today");
-        let reply = self
-            .engine
-            .generate(&system, &self.messages, &self.assistant.parameters);
-        self.messages.push(Message::new(Role::Assistant, reply));
+            .replace("{{current_date}}", "2026-12-31");
+        // History excludes the empty placeholder we just pushed.
+        let history = self.messages[..self.messages.len() - 1].to_vec();
+        let engine = self.current_engine();
+        let gen = engine.start(&system, &history, &self.assistant.parameters);
+        self.generating = Some(gen);
+    }
 
-        if let Some(id) = self.active.clone() {
-            store::save_messages(&id, &self.messages);
-            if let Some(t) = self.threads.iter_mut().find(|t| t.id == id) {
-                t.updated = crate::model::now_ms();
-                store::save_thread(t);
+    /// Drain streamed tokens into the last (assistant) message.
+    fn poll_generation(&mut self, ctx: &egui::Context) {
+        let mut finished = false;
+        let mut done_counts: Option<(u32, f32)> = None;
+        let mut err: Option<String> = None;
+
+        if let Some(gen) = &self.generating {
+            loop {
+                match gen.rx.try_recv() {
+                    Ok(GenEvent::Token(t)) => {
+                        if let Some(last) = self.messages.last_mut() {
+                            last.text.push_str(&t);
+                        }
+                    }
+                    Ok(GenEvent::Done { tokens, tok_per_sec }) => {
+                        done_counts = Some((tokens, tok_per_sec));
+                        finished = true;
+                        break;
+                    }
+                    Ok(GenEvent::Error(e)) => {
+                        err = Some(e);
+                        finished = true;
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        finished = true;
+                        break;
+                    }
+                }
             }
-            // keep most-recent on top
-            self.threads.sort_by(|a, b| b.updated.cmp(&a.updated));
+        }
+
+        if let Some(e) = err {
+            if let Some(last) = self.messages.last_mut() {
+                if last.text.is_empty() {
+                    last.text = format!("[error] {e}");
+                } else {
+                    last.text.push_str(&format!("\n\n[error] {e}"));
+                }
+            }
+        }
+        if let Some((tokens, tps)) = done_counts {
+            if let Some(last) = self.messages.last_mut() {
+                last.tokens = Some(tokens);
+                last.tokens_per_sec = Some(tps);
+            }
+        }
+
+        if finished {
+            self.generating = None;
+            self.persist_active();
+        } else if self.generating.is_some() {
+            // keep the UI animating while tokens arrive
+            ctx.request_repaint();
         }
     }
 
@@ -155,10 +259,43 @@ impl LuxonApp {
                         View::Settings
                     };
                 }
-                ui.label(format!("engine: {}", self.engine.name()));
+                self.model_picker(ui);
             });
         });
         ui.add_space(4.0);
+    }
+
+    fn model_picker(&mut self, ui: &mut egui::Ui) {
+        let current = self.engine_label();
+        egui::ComboBox::from_id_salt("model_picker")
+            .selected_text(current)
+            .show_ui(ui, |ui| {
+                // Mock engine (always available).
+                if ui.selectable_label(false, "mock").clicked() {
+                    self.settings.selected_provider.clear();
+                    self.settings.selected_model.clear();
+                    store::save_settings(&self.settings);
+                }
+                let mut pick: Option<(String, String)> = None;
+                for p in &self.providers {
+                    if !p.active {
+                        continue;
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new(&p.name).strong().weak());
+                    for m in &p.models {
+                        let label = format!("{}:{}", p.id, m);
+                        if ui.selectable_label(false, label).clicked() {
+                            pick = Some((p.id.clone(), m.clone()));
+                        }
+                    }
+                }
+                if let Some((pid, m)) = pick {
+                    self.settings.selected_provider = pid;
+                    self.settings.selected_model = m;
+                    store::save_settings(&self.settings);
+                }
+            });
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
@@ -207,17 +344,24 @@ impl LuxonApp {
     }
 
     fn chat(&mut self, ui: &mut egui::Ui) {
+        let busy = self.generating.is_some();
         egui::Panel::bottom("composer").show(ui, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let resp = ui.add_sized(
                     [ui.available_width() - 72.0, 28.0],
                     egui::TextEdit::singleline(&mut self.input)
-                        .hint_text("Message luxon..."),
+                        .hint_text(if busy {
+                            "luxon is replying..."
+                        } else {
+                            "Message luxon..."
+                        })
+                        .interactive(!busy),
                 );
-                let clicked = ui.button("Send").clicked();
-                let entered =
-                    resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let clicked = ui.add_enabled(!busy, egui::Button::new("Send")).clicked();
+                let entered = !busy
+                    && resp.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if clicked || entered {
                     self.submit();
                     resp.request_focus();
@@ -234,15 +378,12 @@ impl LuxonApp {
                     if self.messages.is_empty() {
                         ui.add_space(20.0);
                         ui.label(
-                            egui::RichText::new("Start a conversation below.")
-                                .weak(),
+                            egui::RichText::new("Start a conversation below.").weak(),
                         );
                     }
                     for m in &self.messages {
                         let (who, color) = match m.role {
-                            Role::User => {
-                                ("you", egui::Color32::from_rgb(120, 170, 255))
-                            }
+                            Role::User => ("you", egui::Color32::from_rgb(120, 170, 255)),
                             Role::Assistant => {
                                 ("luxon", egui::Color32::from_rgb(170, 225, 150))
                             }
@@ -252,8 +393,22 @@ impl LuxonApp {
                         };
                         ui.horizontal_wrapped(|ui| {
                             ui.colored_label(color, format!("{who}:"));
-                            ui.label(&m.text);
+                            let text = if m.text.is_empty() && busy {
+                                "..."
+                            } else {
+                                m.text.as_str()
+                            };
+                            ui.label(text);
                         });
+                        if let (Some(tok), Some(tps)) = (m.tokens, m.tokens_per_sec) {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{tok} tokens · {tps:.1} tok/s"
+                                ))
+                                .small()
+                                .weak(),
+                            );
+                        }
                         ui.add_space(8.0);
                     }
                 });
@@ -266,6 +421,7 @@ impl LuxonApp {
             .show(ui, |ui| {
                 ui.add_space(6.0);
                 ui.selectable_value(&mut self.tab, SettingsTab::General, "General");
+                ui.selectable_value(&mut self.tab, SettingsTab::Providers, "Providers");
                 ui.selectable_value(&mut self.tab, SettingsTab::Parameters, "Parameters");
                 ui.selectable_value(&mut self.tab, SettingsTab::Assistant, "Assistant");
                 ui.selectable_value(&mut self.tab, SettingsTab::Engine, "Engine");
@@ -275,6 +431,7 @@ impl LuxonApp {
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
                 SettingsTab::General => self.tab_general(ui),
+                SettingsTab::Providers => self.tab_providers(ui),
                 SettingsTab::Parameters => self.tab_parameters(ui),
                 SettingsTab::Assistant => self.tab_assistant(ui),
                 SettingsTab::Engine => self.tab_engine(ui),
@@ -303,6 +460,79 @@ impl LuxonApp {
         ui.monospace(store::data_root().display().to_string());
     }
 
+    fn tab_providers(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Model Providers");
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(
+                "Enable a provider and paste its API key to chat with its models. \
+                 All endpoints are OpenAI-compatible.",
+            )
+            .weak(),
+        );
+        ui.add_space(10.0);
+
+        let mut changed = false;
+        let mut add_model: Option<(usize, String)> = None;
+        for (i, p) in self.providers.iter_mut().enumerate() {
+            egui::CollapsingHeader::new(format!("{}  ({})", p.name, p.id))
+                .id_salt(format!("prov_{i}"))
+                .show(ui, |ui| {
+                    changed |= ui.checkbox(&mut p.active, "Enabled").changed();
+                    ui.horizontal(|ui| {
+                        ui.label("API key");
+                        changed |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut p.api_key)
+                                    .password(true)
+                                    .desired_width(320.0)
+                                    .hint_text("sk-..."),
+                            )
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Base URL");
+                        changed |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut p.base_url)
+                                    .desired_width(320.0),
+                            )
+                            .changed();
+                    });
+                    if !p.explore_url.is_empty() {
+                        ui.hyperlink_to("Get API key / browse models", &p.explore_url);
+                    }
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Models").strong());
+                    let mut remove: Option<usize> = None;
+                    for (mi, m) in p.models.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.monospace(m);
+                            if ui.small_button("x").clicked() {
+                                remove = Some(mi);
+                            }
+                        });
+                    }
+                    if let Some(mi) = remove {
+                        p.models.remove(mi);
+                        changed = true;
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("+ add model").clicked() {
+                            add_model = Some((i, String::new()));
+                        }
+                    });
+                });
+        }
+        if let Some((i, _)) = add_model {
+            self.providers[i].models.push("new-model".to_owned());
+            changed = true;
+        }
+        if changed {
+            store::save_providers(&self.providers);
+        }
+    }
+
     fn tab_parameters(&mut self, ui: &mut egui::Ui) {
         ui.heading("Model Parameters");
         ui.add_space(8.0);
@@ -318,15 +548,10 @@ impl LuxonApp {
             .add(egui::Slider::new(&mut p.top_k, 0..=100).text("top_k"))
             .changed();
         changed |= ui
-            .add(
-                egui::Slider::new(&mut p.repeat_penalty, 0.8..=2.0)
-                    .text("repeat_penalty"),
-            )
+            .add(egui::Slider::new(&mut p.repeat_penalty, 0.8..=2.0).text("repeat_penalty"))
             .changed();
         changed |= ui
-            .add(
-                egui::Slider::new(&mut p.max_tokens, 64..=8192).text("max_tokens"),
-            )
+            .add(egui::Slider::new(&mut p.max_tokens, 64..=8192).text("max_tokens"))
             .changed();
         if changed {
             store::save_assistant(&self.assistant);
@@ -354,11 +579,12 @@ impl LuxonApp {
     }
 
     fn tab_engine(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Engine");
+        ui.heading("Local Engine");
         ui.add_space(8.0);
         ui.label(
             egui::RichText::new(
-                "Inference backend: mock (real mistral.rs backend lands in M2).",
+                "Local inference (mistral.rs + llama.cpp) lands in M2b/M2c. \
+                 These knobs apply to the local GGUF backend.",
             )
             .weak(),
         );
@@ -385,16 +611,22 @@ impl LuxonApp {
         ui.label(format!("version {}", env!("CARGO_PKG_VERSION")));
         ui.label("A tiny native local-LLM chat app. Pure Rust.");
         ui.add_space(6.0);
-        ui.hyperlink_to("github.com/nikhilsaps/luxon", "https://github.com/nikhilsaps/luxon");
+        ui.hyperlink_to(
+            "github.com/nikhilsaps/luxon",
+            "https://github.com/nikhilsaps/luxon",
+        );
     }
 }
 
 impl eframe::App for LuxonApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         if !self.theme_applied {
-            self.apply_theme(ui.ctx());
+            self.apply_theme(&ctx);
             self.theme_applied = true;
         }
+
+        self.poll_generation(&ctx);
 
         egui::Panel::top("header").show(ui, |ui| self.header(ui));
         egui::Panel::left("sidebar")

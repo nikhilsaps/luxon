@@ -126,6 +126,12 @@ pub enum ThemeMode {
 pub struct Settings {
     pub theme: ThemeMode,
     pub default_model: String,
+    /// Provider id of the currently selected chat model ("" = mock engine).
+    #[serde(default)]
+    pub selected_provider: String,
+    /// Model id within that provider.
+    #[serde(default)]
+    pub selected_model: String,
     pub ctx_size: u32,
     pub gpu_layers: i32,
     pub threads: i32,
@@ -136,6 +142,8 @@ impl Default for Settings {
         Self {
             theme: ThemeMode::Dark,
             default_model: "mock".to_owned(),
+            selected_provider: String::new(),
+            selected_model: String::new(),
             ctx_size: 8192,
             gpu_layers: -1,
             threads: -1,

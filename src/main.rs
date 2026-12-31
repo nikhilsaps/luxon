@@ -5,6 +5,7 @@
 mod app;
 mod engine;
 mod model;
+mod providers;
 mod store;
 
 use app::LuxonApp;

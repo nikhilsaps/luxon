@@ -115,3 +115,24 @@ pub fn save_messages(thread_id: &str, msgs: &[Message]) {
     }
     let _ = fs::write(dir.join("messages.jsonl"), buf);
 }
+
+// ---- providers ----
+
+use crate::providers::Provider;
+
+pub fn load_providers() -> Vec<Provider> {
+    let p = data_root().join("providers.json");
+    let saved: Vec<Provider> = fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    crate::providers::merge(saved)
+}
+
+pub fn save_providers(list: &[Provider]) {
+    let root = data_root();
+    ensure(&root);
+    if let Ok(j) = serde_json::to_string_pretty(list) {
+        let _ = fs::write(root.join("providers.json"), j);
+    }
+}
