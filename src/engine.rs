@@ -5,7 +5,7 @@
 pub mod llamacpp;
 pub mod openai_http;
 
-use crate::model::{Message, Parameters};
+use crate::model::{LocalEngine, Message, Parameters};
 use std::sync::mpsc::Receiver;
 
 /// A single event in a streaming generation.
@@ -91,6 +91,43 @@ impl Engine for MockEngine {
     }
 }
 
+/// A trivial engine that emits a single status/error and finishes. Used when a
+/// requested backend is unavailable in this build, so the UI shows a clear
+/// message instead of silently falling back.
+pub struct NoticeEngine {
+    msg: String,
+    is_error: bool,
+}
+
+impl NoticeEngine {
+    pub fn error(msg: impl Into<String>) -> Self {
+        Self { msg: msg.into(), is_error: true }
+    }
+}
+
+impl Engine for NoticeEngine {
+    fn name(&self) -> &str {
+        "notice"
+    }
+    fn start(&self, _system: &str, _history: &[Message], _params: &Parameters) -> Generation {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let msg = self.msg.clone();
+        let is_error = self.is_error;
+        std::thread::spawn(move || {
+            if is_error {
+                let _ = tx.send(GenEvent::Error(msg));
+            } else {
+                let _ = tx.send(GenEvent::Token(msg));
+                let _ = tx.send(GenEvent::Done { tokens: 0, tok_per_sec: 0.0 });
+            }
+        });
+        Generation { rx }
+    }
+}
+
+#[cfg(feature = "mistralrs")]
+pub mod mistralrs_engine;
+
 // ---------------------------------------------------------------------------
 // EngineConfig: a cloneable snapshot of everything needed to build an Engine.
 // Both the GUI (current_engine) and the local HTTP server construct engines
@@ -115,6 +152,8 @@ pub struct EngineConfig {
     pub tools: Vec<serde_json::Value>,
     /// Executor that runs tool calls (MCP + RAG internal tools).
     pub tool_exec: Option<std::sync::Arc<dyn crate::mcp::ToolExec>>,
+    /// Backend for local GGUF models (ignored for cloud providers).
+    pub local_engine: LocalEngine,
 }
 
 impl EngineConfig {
@@ -133,16 +172,38 @@ impl EngineConfig {
             return Box::new(MockEngine::new());
         }
         if self.provider == "local" {
-            return Box::new(llamacpp::LlamaEngine::new(
-                llama,
-                self.llama_bin.clone(),
-                self.model.clone(),
-                local_label(&self.model),
-                self.gpu_layers,
-                self.ctx_size,
-                self.threads,
-                self.log_dir.clone(),
-            ));
+            match self.local_engine {
+                LocalEngine::LlamaCpp => {
+                    return Box::new(llamacpp::LlamaEngine::new(
+                        llama,
+                        self.llama_bin.clone(),
+                        self.model.clone(),
+                        local_label(&self.model),
+                        self.gpu_layers,
+                        self.ctx_size,
+                        self.threads,
+                        self.log_dir.clone(),
+                    ));
+                }
+                LocalEngine::MistralRs => {
+                    #[cfg(feature = "mistralrs")]
+                    {
+                        return Box::new(mistralrs_engine::MistralRsEngine::new(
+                            self.model.clone(),
+                            local_label(&self.model),
+                            self.ctx_size,
+                        ));
+                    }
+                    #[cfg(not(feature = "mistralrs"))]
+                    {
+                        return Box::new(NoticeEngine::error(
+                            "mistral.rs engine is not compiled into this build. \
+                             Rebuild luxon with `--features mistralrs` to use it, \
+                             or pick the llama.cpp engine for this model.",
+                        ));
+                    }
+                }
+            }
         }
         if let Some(p) = self.providers.iter().find(|p| p.id == self.provider) {
             if p.active && !p.api_key.is_empty() {

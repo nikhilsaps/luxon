@@ -26,7 +26,7 @@ pub mod font {
 }
 
 /// Corner radius used on every framed widget.
-pub const RADIUS: u8 = 8;
+pub const RADIUS: u8 = 10;
 
 /// A full color set. Two instances: dark and light.
 #[derive(Clone, Copy)]
@@ -48,34 +48,34 @@ pub struct Palette {
 impl Palette {
     pub const fn dark() -> Self {
         Self {
-            accent: Color32::from_rgb(0x63, 0x66, 0xf1),
-            accent_weak: Color32::from_rgb(0x2a, 0x2c, 0x50),
-            bg: Color32::from_rgb(0x0d, 0x0f, 0x13),
-            surface: Color32::from_rgb(0x15, 0x18, 0x1e),
-            raised: Color32::from_rgb(0x1b, 0x1f, 0x27),
-            border: Color32::from_rgb(0x27, 0x2c, 0x35),
-            text: Color32::from_rgb(0xe7, 0xe9, 0xec),
-            muted: Color32::from_rgb(0x9a, 0xa2, 0xae),
-            ok: Color32::from_rgb(0x54, 0xa9, 0x79),
+            accent: Color32::from_rgb(0xf1, 0x74, 0x55),
+            accent_weak: Color32::from_rgb(0x3a, 0x26, 0x20),
+            bg: Color32::from_rgb(0x12, 0x12, 0x12),
+            surface: Color32::from_rgb(0x1a, 0x1a, 0x1a),
+            raised: Color32::from_rgb(0x26, 0x26, 0x26),
+            border: Color32::from_rgb(0x2b, 0x2b, 0x2b),
+            text: Color32::from_rgb(0xfa, 0xfa, 0xfa),
+            muted: Color32::from_rgb(0xa1, 0xa1, 0xa1),
+            ok: Color32::from_rgb(0x4e, 0xa5, 0x71),
             warn: Color32::from_rgb(0xd9, 0xa4, 0x41),
-            err: Color32::from_rgb(0xd2, 0x69, 0x5c),
+            err: Color32::from_rgb(0xe5, 0x48, 0x4d),
             dark: true,
         }
     }
 
     pub const fn light() -> Self {
         Self {
-            accent: Color32::from_rgb(0x5a, 0x5d, 0xe6),
-            accent_weak: Color32::from_rgb(0xe3, 0xe4, 0xfb),
-            bg: Color32::from_rgb(0xf7, 0xf8, 0xfa),
+            accent: Color32::from_rgb(0xf1, 0x74, 0x55),
+            accent_weak: Color32::from_rgb(0xfd, 0xe8, 0xe2),
+            bg: Color32::from_rgb(0xff, 0xff, 0xff),
             surface: Color32::from_rgb(0xff, 0xff, 0xff),
-            raised: Color32::from_rgb(0xf0, 0xf2, 0xf5),
-            border: Color32::from_rgb(0xd9, 0xdd, 0xe3),
-            text: Color32::from_rgb(0x1a, 0x1d, 0x23),
-            muted: Color32::from_rgb(0x66, 0x6d, 0x78),
+            raised: Color32::from_rgb(0xf5, 0xf5, 0xf5),
+            border: Color32::from_rgb(0xe5, 0xe5, 0xe5),
+            text: Color32::from_rgb(0x0a, 0x0a, 0x0a),
+            muted: Color32::from_rgb(0x73, 0x73, 0x73),
             ok: Color32::from_rgb(0x2e, 0x8b, 0x57),
             warn: Color32::from_rgb(0xb5, 0x7e, 0x1a),
-            err: Color32::from_rgb(0xc0, 0x44, 0x38),
+            err: Color32::from_rgb(0xe5, 0x48, 0x4d),
             dark: false,
         }
     }
@@ -101,14 +101,14 @@ fn style_mutate(style: &mut egui::Style, p: Palette) {
     // --- Type scale -------------------------------------------------------
     let prop = FontFamily::Proportional;
     let mono = FontFamily::Monospace;
-    style.text_styles.insert(TextStyle::Heading, FontId::new(font::HEADING, prop.clone()));
+    style.text_styles.insert(TextStyle::Heading, FontId::new(font::HEADING, FontFamily::Name("semibold".into())));
     style.text_styles.insert(TextStyle::Body, FontId::new(font::BODY, prop.clone()));
     style.text_styles.insert(TextStyle::Button, FontId::new(font::BODY, prop.clone()));
     style.text_styles.insert(TextStyle::Small, FontId::new(font::SMALL, prop.clone()));
     style.text_styles.insert(TextStyle::Monospace, FontId::new(font::SMALL, mono));
     style.text_styles.insert(
         TextStyle::Name("display".into()),
-        FontId::new(font::DISPLAY, prop),
+        FontId::new(font::DISPLAY, FontFamily::Name("semibold".into())),
     );
 
     // --- Spacing on the grid ---------------------------------------------
@@ -265,4 +265,39 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
     Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
+}
+
+/// Install the bundled Inter font as the default proportional face, plus a
+/// SemiBold named family for headings/emphasis. Call once at startup, before
+/// the first `apply`. egui's emoji fallback is preserved after Inter.
+pub fn install_fonts(ctx: &egui::Context) {
+    use egui::{FontData, FontDefinitions};
+    use std::sync::Arc;
+    let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert(
+        "Inter".to_owned(),
+        Arc::new(FontData::from_static(include_bytes!("../assets/Inter-Regular.ttf"))),
+    );
+    fonts.font_data.insert(
+        "Inter-Medium".to_owned(),
+        Arc::new(FontData::from_static(include_bytes!("../assets/Inter-Medium.ttf"))),
+    );
+    fonts.font_data.insert(
+        "Inter-SemiBold".to_owned(),
+        Arc::new(FontData::from_static(include_bytes!("../assets/Inter-SemiBold.ttf"))),
+    );
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, "Inter".to_owned());
+    fonts.families.insert(
+        FontFamily::Name("medium".into()),
+        vec!["Inter-Medium".to_owned(), "Inter".to_owned()],
+    );
+    fonts.families.insert(
+        FontFamily::Name("semibold".into()),
+        vec!["Inter-SemiBold".to_owned(), "Inter".to_owned()],
+    );
+    ctx.set_fonts(fonts);
 }

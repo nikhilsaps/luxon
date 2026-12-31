@@ -2,6 +2,7 @@
 //! are conceptually interchangeable (threads, assistants, parameters).
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_ms() -> i64 {
@@ -9,6 +10,28 @@ pub fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Which in-process/subprocess backend runs a *local* GGUF model. Cloud
+/// providers always use the HTTP engine; this only applies to provider="local".
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LocalEngine {
+    /// Managed llama-server.exe subprocess (prebuilt CUDA binary). Default.
+    #[default]
+    LlamaCpp,
+    /// mistral.rs, compiled in-process (needs the `mistralrs` build feature).
+    MistralRs,
+}
+
+impl LocalEngine {
+    pub fn label(&self) -> &'static str {
+        match self {
+            LocalEngine::LlamaCpp => "llama.cpp",
+            LocalEngine::MistralRs => "mistral.rs",
+        }
+    }
+    pub const ALL: [LocalEngine; 2] = [LocalEngine::LlamaCpp, LocalEngine::MistralRs];
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +181,12 @@ pub struct Settings {
     /// Embedding model id within that provider.
     #[serde(default)]
     pub embed_model: String,
+    /// Default backend for local GGUF models.
+    #[serde(default)]
+    pub default_local_engine: LocalEngine,
+    /// Per-model engine overrides, keyed by model path. Absent = use default.
+    #[serde(default)]
+    pub model_engines: BTreeMap<String, LocalEngine>,
 }
 
 pub fn default_font_scale() -> f32 {
@@ -179,6 +208,8 @@ impl Default for Settings {
             font_scale: 1.0,
             embed_provider: String::new(),
             embed_model: String::new(),
+            default_local_engine: LocalEngine::default(),
+            model_engines: BTreeMap::new(),
         }
     }
 }

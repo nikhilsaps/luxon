@@ -111,8 +111,9 @@ pub struct LuxonApp {
 }
 
 impl LuxonApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let settings = store::load_settings();
+        crate::theme::install_fonts(&cc.egui_ctx);
         let assistants = store::load_assistants();
         let providers = store::load_providers();
         let threads = store::list_threads();
@@ -159,6 +160,7 @@ impl LuxonApp {
                 providers: Vec::new(),
                 tools: Vec::new(),
                 tool_exec: None,
+                local_engine: crate::model::LocalEngine::default(),
             })),
             server_port: "1337".to_owned(),
             mcp: crate::mcp::McpManager::new(),
@@ -226,6 +228,15 @@ impl LuxonApp {
                 } else {
                     None
                 }
+            },
+            local_engine: if self.settings.selected_provider == "local" {
+                self.settings
+                    .model_engines
+                    .get(&self.settings.selected_model)
+                    .copied()
+                    .unwrap_or(self.settings.default_local_engine)
+            } else {
+                crate::model::LocalEngine::default()
             },
         }
     }
@@ -782,26 +793,40 @@ impl LuxonApp {
             if self.rag_enabled {
                 self.attachments_bar(ui);
             }
-            ui.horizontal(|ui| {
-                let resp = ui.add_sized(
-                    [ui.available_width() - 72.0, 28.0],
-                    egui::TextEdit::singleline(&mut self.input)
-                        .hint_text(if busy {
-                            "luxon is replying..."
-                        } else {
-                            "Message luxon..."
-                        })
-                        .interactive(!busy),
-                );
-                let clicked = ui.add_enabled(!busy, egui::Button::new("Send")).clicked();
-                let entered = !busy
-                    && resp.lost_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if clicked || entered {
-                    self.submit();
-                    resp.request_focus();
-                }
-            });
+            let p = if ui.visuals().dark_mode {
+                crate::theme::Palette::dark()
+            } else {
+                crate::theme::Palette::light()
+            };
+            egui::Frame::new()
+                .fill(p.surface)
+                .stroke(egui::Stroke::new(1.0, p.border))
+                .corner_radius(egui::CornerRadius::same(18))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let resp = ui.add_sized(
+                            [ui.available_width() - 64.0, 24.0],
+                            egui::TextEdit::singleline(&mut self.input)
+                                .frame(egui::Frame::default())
+                                .hint_text(if busy {
+                                    "luxon is replying..."
+                                } else {
+                                    "Message luxon..."
+                                })
+                                .interactive(!busy),
+                        );
+                        let clicked =
+                            ui.add_enabled(!busy, egui::Button::new("Send")).clicked();
+                        let entered = !busy
+                            && resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if clicked || entered {
+                            self.submit();
+                            resp.request_focus();
+                        }
+                    });
+                });
             ui.add_space(6.0);
         });
 
@@ -829,67 +854,106 @@ impl LuxonApp {
                     }
                     let count = self.messages.len();
                     for idx in 0..count {
-                        let (who, color) = match self.messages[idx].role {
-                            Role::User => ("you", egui::Color32::from_rgb(120, 170, 255)),
-                            Role::Assistant => {
-                                ("luxon", egui::Color32::from_rgb(170, 225, 150))
+                        let role = self.messages[idx].role;
+                        let is_last = idx + 1 == count;
+                        let empty = self.messages[idx].text.is_empty();
+                        let p = if ui.visuals().dark_mode {
+                            crate::theme::Palette::dark()
+                        } else {
+                            crate::theme::Palette::light()
+                        };
+                        let text = self.messages[idx].text.clone();
+                        match role {
+                            Role::User => {
+                                ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                                    let max_w = (ui.available_width() * 0.8).max(140.0);
+                                    egui::Frame::new()
+                                        .fill(p.raised)
+                                        .corner_radius(egui::CornerRadius::same(10))
+                                        .inner_margin(egui::Margin::symmetric(12, 8))
+                                        .show(ui, |ui| {
+                                            ui.set_max_width(max_w);
+                                            ui.label(egui::RichText::new(&text).color(p.text));
+                                        });
+                                });
+                                if !(empty && busy) {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if !busy && ghost_button(ui, "Delete", p.muted).clicked() {
+                                                action = Some(MsgAction::Delete(idx));
+                                            }
+                                            if !busy && ghost_button(ui, "Branch", p.muted).clicked() {
+                                                action = Some(MsgAction::Branch(idx));
+                                            }
+                                            if !busy && ghost_button(ui, "Edit", p.muted).clicked() {
+                                                action = Some(MsgAction::Edit(idx));
+                                            }
+                                            if ghost_button(ui, "Copy", p.muted).clicked() {
+                                                ui.ctx().copy_text(text.clone());
+                                            }
+                                        },
+                                    );
+                                }
                             }
                             Role::System => {
-                                ("system", egui::Color32::from_rgb(200, 180, 120))
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(&text).small().italics().color(p.muted),
+                                    );
+                                });
                             }
-                        };
-                        let is_last = idx + 1 == count;
-                        let role = self.messages[idx].role;
-                        let empty = self.messages[idx].text.is_empty();
-                        ui.colored_label(color, format!("{who}:"));
-                        if empty && busy {
-                            let st = self
-                                .gen_status
-                                .clone()
-                                .unwrap_or_else(|| "...".to_owned());
-                            ui.label(egui::RichText::new(st).italics().weak());
-                        } else {
-                            crate::markdown::render(ui, &self.messages[idx].text);
+                            Role::Assistant => {
+                                if empty && busy {
+                                    let st = self
+                                        .gen_status
+                                        .clone()
+                                        .unwrap_or_else(|| "...".to_owned());
+                                    ui.label(egui::RichText::new(st).italics().color(p.muted));
+                                } else {
+                                    crate::markdown::render(ui, &text);
+                                }
+                                if !(empty && busy) {
+                                    let (tok, tps) = (
+                                        self.messages[idx].tokens,
+                                        self.messages[idx].tokens_per_sec,
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        if ghost_button(ui, "Copy", p.muted).clicked() {
+                                            ui.ctx().copy_text(text.clone());
+                                        }
+                                        if is_last
+                                            && !busy
+                                            && ghost_button(ui, "Regenerate", p.muted).clicked()
+                                        {
+                                            action = Some(MsgAction::Regen);
+                                        }
+                                        if !busy && ghost_button(ui, "Branch", p.muted).clicked() {
+                                            action = Some(MsgAction::Branch(idx));
+                                        }
+                                        if !busy && ghost_button(ui, "Delete", p.muted).clicked() {
+                                            action = Some(MsgAction::Delete(idx));
+                                        }
+                                        if let (Some(tok), Some(tps)) = (tok, tps) {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{tok} tok \u{00b7} {tps:.1} tok/s"
+                                                        ))
+                                                        .small()
+                                                        .color(p.muted),
+                                                    );
+                                                },
+                                            );
+                                        }
+                                    });
+                                }
+                            }
                         }
-                        let (tok, tps) =
-                            (self.messages[idx].tokens, self.messages[idx].tokens_per_sec);
-                        if let (Some(tok), Some(tps)) = (tok, tps) {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{tok} tokens · {tps:.1} tok/s"
-                                ))
-                                .small()
-                                .weak(),
-                            );
-                        }
-                        if !(empty && busy) {
-                            ui.horizontal(|ui| {
-                                let text = self.messages[idx].text.clone();
-                                if ui.small_button("Copy").clicked() {
-                                    ui.ctx().copy_text(text);
-                                }
-                                if role == Role::User
-                                    && !busy
-                                    && ui.small_button("Edit").clicked()
-                                {
-                                    action = Some(MsgAction::Edit(idx));
-                                }
-                                if role == Role::Assistant
-                                    && is_last
-                                    && !busy
-                                    && ui.small_button("Regenerate").clicked()
-                                {
-                                    action = Some(MsgAction::Regen);
-                                }
-                                if !busy && ui.small_button("Branch").clicked() {
-                                    action = Some(MsgAction::Branch(idx));
-                                }
-                                if !busy && ui.small_button("Delete").clicked() {
-                                    action = Some(MsgAction::Delete(idx));
-                                }
-                            });
-                        }
-                        ui.add_space(10.0);
+                        ui.add_space(crate::theme::space::S4);
                     }
                 });
         });
@@ -1270,11 +1334,11 @@ impl LuxonApp {
     }
 
     fn tab_models(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Local Models (llama.cpp)");
+        ui.heading("Local Models");
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new(
-                "luxon runs GGUF models through a managed llama-server subprocess                  (same engine as Jan, no C++ build). Drop .gguf files in the models                  folder, then pick one from the model selector.",
+                "luxon runs GGUF models locally. llama.cpp uses a managed llama-server                  subprocess (same engine as Jan); mistral.rs runs in-process (opt-in build).                  Drop .gguf files in the models folder, then pick one.",
             )
             .weak(),
         );
@@ -1319,6 +1383,33 @@ impl LuxonApp {
         ui.add_space(12.0);
         ui.separator();
         ui.horizontal(|ui| {
+            ui.label("Default local engine");
+            let before = self.settings.default_local_engine;
+            egui::ComboBox::from_id_salt("default_local_engine")
+                .selected_text(self.settings.default_local_engine.label())
+                .show_ui(ui, |ui| {
+                    for e in crate::model::LocalEngine::ALL {
+                        ui.selectable_value(
+                            &mut self.settings.default_local_engine,
+                            e,
+                            e.label(),
+                        );
+                    }
+                });
+            if before != self.settings.default_local_engine {
+                changed = true;
+            }
+        });
+        ui.label(
+            egui::RichText::new(
+                "Used for any model without its own engine override below.",
+            )
+            .small()
+            .weak(),
+        );
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Available models").strong());
             if ui.small_button("refresh").clicked() {
                 changed = true;
@@ -1340,13 +1431,19 @@ impl LuxonApp {
             };
             let mut pick: Option<String> = None;
             let mut del: Option<String> = None;
-            for lm in &self.local_models {
-                let is_sel = lm.path == selected;
-                let gb = lm.size_bytes as f64 / 1_073_741_824.0;
-                let label = format!("{}  ({:.2} GB)", lm.name, gb);
+            let rows: Vec<(String, String, u64)> = self
+                .local_models
+                .iter()
+                .map(|lm| (lm.name.clone(), lm.path.clone(), lm.size_bytes))
+                .collect();
+            let default_engine = self.settings.default_local_engine;
+            for (name, path, size_bytes) in rows {
+                let is_sel = path == selected;
+                let gb = size_bytes as f64 / 1_073_741_824.0;
+                let label = format!("{}  ({:.2} GB)", name, gb);
                 ui.horizontal(|ui| {
                     if ui.selectable_label(is_sel, label).clicked() {
-                        pick = Some(lm.path.clone());
+                        pick = Some(path.clone());
                     }
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
@@ -1356,7 +1453,31 @@ impl LuxonApp {
                                 .on_hover_text("Delete this .gguf file from disk")
                                 .clicked()
                             {
-                                del = Some(lm.path.clone());
+                                del = Some(path.clone());
+                            }
+                            // Per-model engine override.
+                            let mut eng = self
+                                .settings
+                                .model_engines
+                                .get(&path)
+                                .copied()
+                                .unwrap_or(default_engine);
+                            let before = eng;
+                            egui::ComboBox::from_id_salt(format!("eng_{path}"))
+                                .selected_text(eng.label())
+                                .width(96.0)
+                                .show_ui(ui, |ui| {
+                                    for e in crate::model::LocalEngine::ALL {
+                                        ui.selectable_value(&mut eng, e, e.label());
+                                    }
+                                });
+                            if eng != before {
+                                if eng == default_engine {
+                                    self.settings.model_engines.remove(&path);
+                                } else {
+                                    self.settings.model_engines.insert(path.clone(), eng);
+                                }
+                                changed = true;
                             }
                         },
                     );
@@ -2002,6 +2123,12 @@ fn local_label(path: &str) -> String {
         .or_else(|| p.file_stem().and_then(|x| x.to_str()).map(|s| s.to_string()))
         .unwrap_or_else(|| path.to_string())
 }
+
+/// A small, frameless, muted text button for inline message actions.
+fn ghost_button(ui: &mut egui::Ui, label: &str, color: egui::Color32) -> egui::Response {
+    ui.add(egui::Button::new(egui::RichText::new(label).size(12.0).color(color)).frame(false))
+}
+
 
 fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
