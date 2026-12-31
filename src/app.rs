@@ -895,10 +895,41 @@ impl LuxonApp {
         changed |= ui
             .radio_value(&mut self.settings.theme, ThemeMode::Light, "Light")
             .changed();
+        changed |= ui
+            .radio_value(&mut self.settings.theme, ThemeMode::System, "System")
+            .changed();
+
+        ui.add_space(12.0);
+        ui.label("Appearance");
+        changed |= ui
+            .add(
+                egui::Slider::new(&mut self.settings.font_scale, 0.8..=1.6)
+                    .text("font scale"),
+            )
+            .changed();
+
         if changed {
             store::save_settings(&self.settings);
             self.theme_applied = false;
         }
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.label(egui::RichText::new("Keyboard shortcuts").strong());
+        ui.add_space(4.0);
+        egui::Grid::new("shortcuts").num_columns(2).spacing([24.0, 4.0]).show(ui, |ui| {
+            for (k, d) in [
+                ("Ctrl + N", "New chat"),
+                ("Ctrl + ,", "Toggle settings"),
+                ("Esc", "Back to chat"),
+                ("Enter", "Send message"),
+            ] {
+                ui.monospace(k);
+                ui.label(d);
+                ui.end_row();
+            }
+        });
+
         ui.add_space(12.0);
         ui.label("Data folder");
         ui.monospace(store::data_root().display().to_string());
@@ -1301,7 +1332,25 @@ impl eframe::App for LuxonApp {
         let ctx = ui.ctx().clone();
         if !self.theme_applied {
             self.apply_theme(&ctx);
+            ctx.set_zoom_factor(self.settings.font_scale.clamp(0.6, 2.0));
             self.theme_applied = true;
+        }
+
+        // Global keyboard shortcuts.
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
+            self.new_thread();
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
+            self.view = if self.view == View::Settings {
+                View::Chat
+            } else {
+                View::Settings
+            };
+        }
+        if self.view != View::Chat
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.view = View::Chat;
         }
 
         self.poll_generation(&ctx);

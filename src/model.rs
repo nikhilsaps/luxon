@@ -149,6 +149,13 @@ pub struct Settings {
     /// Folder scanned for local GGUF models ("" = data/models).
     #[serde(default)]
     pub models_dir: String,
+    /// UI zoom / font scale (1.0 = default).
+    #[serde(default = "default_font_scale")]
+    pub font_scale: f32,
+}
+
+pub fn default_font_scale() -> f32 {
+    1.0
 }
 
 impl Default for Settings {
@@ -163,6 +170,7 @@ impl Default for Settings {
             threads: -1,
             llama_bin: String::new(),
             models_dir: String::new(),
+            font_scale: 1.0,
         }
     }
 }
