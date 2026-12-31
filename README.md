@@ -122,4 +122,5 @@ pick a cloud provider.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The bundled [Inter](https://github.com/rsms/inter) font is under the
+[SIL Open Font License 1.1](assets/Inter-LICENSE.txt).

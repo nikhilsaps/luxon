@@ -6,3 +6,4 @@
 /models
 build.log
 /target-dl
+*.log
