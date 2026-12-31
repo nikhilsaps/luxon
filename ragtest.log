@@ -33,9 +33,15 @@ help: remove these parentheses
     |
 
 warning: unused import: `std::io::Read`
-   --> src\engine\openai_http.rs:375:21
+   --> src\rag.rs:239:21
     |
-375 |                 use std::io::Read;
+239 |                 use std::io::Read;
+    |                     ^^^^^^^^^^^^^
+
+warning: unused import: `std::io::Read`
+   --> src\engine\openai_http.rs:379:21
+    |
+379 |                 use std::io::Read;
     |                     ^^^^^^^^^^^^^
 
 warning: method `name` is never used
@@ -79,54 +85,24 @@ warning: field `server` is never read
    = note: `McpTool` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
 
 warning: method `connected_servers` is never used
-   --> src\mcp.rs:366:12
+   --> src\mcp.rs:372:12
     |
-305 | impl McpManager {
+311 | impl McpManager {
     | --------------- method in this implementation
 ...
-366 |     pub fn connected_servers(&self) -> Vec<(String, usize)> {
+372 |     pub fn connected_servers(&self) -> Vec<(String, usize)> {
     |            ^^^^^^^^^^^^^^^^^
 
-warning: constant `CHUNK_SIZE_CHARS` is never used
-  --> src\rag.rs:16:11
-   |
-16 | pub const CHUNK_SIZE_CHARS: usize = 512;
-   |           ^^^^^^^^^^^^^^^^
-
-warning: constant `OVERLAP_CHARS` is never used
-  --> src\rag.rs:17:11
-   |
-17 | pub const OVERLAP_CHARS: usize = 64;
-   |           ^^^^^^^^^^^^^
-
-warning: constant `DEFAULT_TOP_K` is never used
-  --> src\rag.rs:18:11
-   |
-18 | pub const DEFAULT_TOP_K: usize = 3;
-   |           ^^^^^^^^^^^^^
-
-warning: methods `total_chunks` and `get_chunks` are never used
-   --> src\rag.rs:91:12
+warning: field `top_k_cap` is never read
+   --> src\rag.rs:400:9
     |
- 90 | impl ThreadIndex {
-    | ---------------- methods in this implementation
- 91 |     pub fn total_chunks(&self) -> usize {
-    |            ^^^^^^^^^^^^
-...
-119 |     pub fn get_chunks(&self, file_id: &str, start: usize, end: usize) -> Vec<(usize, String)> {
-    |            ^^^^^^^^^^
-
-warning: function `tool_defs` is never used
-   --> src\rag.rs:136:8
+398 | pub struct RagState {
+    |            -------- field in this struct
+399 |     pub embed: EmbedConfig,
+400 |     pub top_k_cap: usize,
+    |         ^^^^^^^^^
     |
-136 | pub fn tool_defs(top_k_cap: usize) -> Vec<Value> {
-    |        ^^^^^^^^^
-
-warning: function `is_rag_tool` is never used
-   --> src\rag.rs:183:8
-    |
-183 | pub fn is_rag_tool(name: &str) -> bool {
-    |        ^^^^^^^^^^^
+    = note: `RagState` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
 
 warning: function `load_assistant` is never used
   --> src\store.rs:39:8
@@ -157,14 +133,13 @@ warning: constant `TINY` is never used
 25 |     pub const TINY: f32 = 12.0;
    |               ^^^^
 
-warning: `luxon` (bin "luxon" test) generated 20 warnings (run `cargo fix --bin "luxon" -p luxon --tests` to apply 4 suggestions)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.98s
+warning: `luxon` (bin "luxon" test) generated 16 warnings (run `cargo fix --bin "luxon" -p luxon --tests` to apply 4 suggestions)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.19s
      Running unittests src\main.rs (target\debug\deps\luxon-7c3c7bbde7c6750e.exe)
 
-running 3 tests
-test rag::tests::cosine_basics ... ok
-test rag::tests::retrieve_ranks_by_similarity ... ok
-test rag::tests::chunking_overlaps_and_covers ... ok
+running 1 test
+RAG roundtrip ok: ingest -> embed -> retrieve cited cats.txt
+test rag::tests::rag_embed_and_retrieve_roundtrip ... ok
 
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.01s
 

@@ -224,6 +224,73 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].4, "cats");
     }
+
+    // Deterministic fake /v1/embeddings: any text mentioning "cat" maps to
+    // [1,0], anything else to [0,1]. Exercises the real HTTP embed path.
+    #[test]
+    #[ignore]
+    fn rag_embed_and_retrieve_roundtrip() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base = format!("http://{}:{}/v1", addr.ip(), addr.port());
+        let handle = std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let mut b = String::new();
+                use std::io::Read;
+                let _ = req.as_reader().read_to_string(&mut b);
+                let v: Value = serde_json::from_str(&b).unwrap();
+                let inputs = v["input"].as_array().cloned().unwrap_or_default();
+                let data: Vec<Value> = inputs
+                    .iter()
+                    .map(|t| {
+                        let s = t.as_str().unwrap_or("").to_lowercase();
+                        let emb = if s.contains("cat") { [1.0, 0.0] } else { [0.0, 1.0] };
+                        json!({ "embedding": emb })
+                    })
+                    .collect();
+                let payload = json!({ "data": data }).to_string();
+                let resp = tiny_http::Response::from_string(payload).with_header(
+                    "Content-Type: application/json".parse::<tiny_http::Header>().unwrap(),
+                );
+                let _ = req.respond(resp);
+            }
+        });
+
+        let cfg = EmbedConfig {
+            base_url: base,
+            api_key: String::new(),
+            model: "fake-embed".into(),
+        };
+        assert!(cfg.is_ready());
+
+        // Ingest two short docs (each one chunk).
+        let cats = build_indexed_file(&cfg, "cats.txt", "a fluffy cat purrs on the mat").unwrap();
+        let cars = build_indexed_file(&cfg, "cars.txt", "a fast engine roars down the road").unwrap();
+        assert_eq!(cats.chunks.len(), 1);
+        let mut index = ThreadIndex::default();
+        index.files.push(cats);
+        index.files.push(cars);
+        assert_eq!(index.total_chunks(), 2);
+
+        let rag = RagState::new(cfg);
+
+        // list_attachments
+        let la = rag.handle(&index, "list_attachments", json!({})).unwrap();
+        assert!(la.text.contains("cats.txt"), "lists cats.txt: {}", la.text);
+        assert!(la.text.contains("cars.txt"));
+
+        // retrieve a cat query -> cats.txt ranks top
+        let r = rag
+            .handle(&index, "retrieve", json!({ "query": "tell me about a cat", "top_k": 1 }))
+            .unwrap();
+        assert!(!r.is_error);
+        assert!(r.text.contains("cats.txt"), "cat query retrieves cats.txt: {}", r.text);
+        assert!(r.text.contains("fluffy cat"), "returns the cat snippet: {}", r.text);
+        assert!(!r.text.contains("cars.txt"), "does not return the car doc");
+
+        drop(handle);
+        println!("RAG roundtrip ok: ingest -> embed -> retrieve cited cats.txt");
+    }
 }
 
 // ---------------------------------------------------------------------------
