@@ -42,6 +42,7 @@ enum MsgAction {
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum SettingsTab {
     General,
+    Logs,
     Providers,
     Models,
     Parameters,
@@ -865,6 +866,7 @@ impl LuxonApp {
                 ui.selectable_value(&mut self.tab, SettingsTab::Parameters, "Parameters");
                 ui.selectable_value(&mut self.tab, SettingsTab::Assistant, "Assistant");
                 ui.selectable_value(&mut self.tab, SettingsTab::Engine, "Engine");
+                ui.selectable_value(&mut self.tab, SettingsTab::Logs, "Logs");
                 ui.selectable_value(&mut self.tab, SettingsTab::About, "About");
             });
 
@@ -876,6 +878,7 @@ impl LuxonApp {
                 SettingsTab::Parameters => self.tab_parameters(ui),
                 SettingsTab::Assistant => self.tab_assistant(ui),
                 SettingsTab::Engine => self.tab_engine(ui),
+                SettingsTab::Logs => self.tab_logs(ui),
                 SettingsTab::About => self.tab_about(ui),
             });
         });
@@ -1039,17 +1042,40 @@ impl LuxonApp {
                 String::new()
             };
             let mut pick: Option<String> = None;
+            let mut del: Option<String> = None;
             for lm in &self.local_models {
                 let is_sel = lm.path == selected;
                 let gb = lm.size_bytes as f64 / 1_073_741_824.0;
                 let label = format!("{}  ({:.2} GB)", lm.name, gb);
-                if ui.selectable_label(is_sel, label).clicked() {
-                    pick = Some(lm.path.clone());
-                }
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(is_sel, label).clicked() {
+                        pick = Some(lm.path.clone());
+                    }
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if ui
+                                .small_button("delete")
+                                .on_hover_text("Delete this .gguf file from disk")
+                                .clicked()
+                            {
+                                del = Some(lm.path.clone());
+                            }
+                        },
+                    );
+                });
             }
             if let Some(path) = pick {
                 self.settings.selected_provider = "local".to_owned();
                 self.settings.selected_model = path;
+                changed = true;
+            }
+            if let Some(path) = del {
+                let _ = store::delete_model(&path);
+                if self.settings.selected_model == path {
+                    self.settings.selected_provider.clear();
+                    self.settings.selected_model.clear();
+                }
                 changed = true;
             }
         }
@@ -1215,6 +1241,46 @@ impl LuxonApp {
         if changed {
             store::save_settings(&self.settings);
         }
+    }
+
+    fn tab_logs(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Logs");
+        ui.add_space(4.0);
+        let path = store::log_dir().join("llama-server.log");
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("llama-server.log").strong());
+            ui.monospace(path.display().to_string());
+        });
+        ui.add_space(6.0);
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+            "(no log yet \u{2014} start a local model to generate one)".to_owned()
+        });
+        // Show the tail (last ~400 lines) so the view stays responsive.
+        let tail: String = {
+            let lines: Vec<&str> = text.lines().collect();
+            let start = lines.len().saturating_sub(400);
+            lines[start..].join("\n")
+        };
+        ui.horizontal(|ui| {
+            if ui.small_button("copy").clicked() {
+                ui.ctx().copy_text(tail.clone());
+            }
+            ui.label(egui::RichText::new("(tail, last 400 lines)").weak().small());
+        });
+        ui.add_space(4.0);
+        let mut shown = tail;
+        egui::ScrollArea::vertical()
+            .stick_to_bottom(true)
+            .max_height(420.0)
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut shown)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(24)
+                        .interactive(false),
+                );
+            });
     }
 
     fn tab_about(&mut self, ui: &mut egui::Ui) {

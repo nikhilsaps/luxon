@@ -209,6 +209,11 @@ pub fn models_dir(explicit: &str) -> PathBuf {
 }
 
 /// Scan a folder (recursively, one level of subfolders) for GGUF models.
+/// Delete a GGUF model file from disk by its full path.
+pub fn delete_model(path: &str) -> std::io::Result<()> {
+    fs::remove_file(path)
+}
+
 pub fn scan_models(dir: &Path) -> Vec<LocalModel> {
     let mut out = Vec::new();
     collect_gguf(dir, &mut out, 0);
